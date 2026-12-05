@@ -1,4 +1,4 @@
-﻿![UploadRanger](img/main.png)
+![UploadRanger](img/main.png)
 
 # UploadRanger
 
@@ -166,6 +166,7 @@ pip install -r requirements.txt
 pip install "httpx[http2,brotli]>=0.27.0,<1.0.0"
 pip install "httpcore[asyncio]>=0.17.0,<2.0.0"
 pip install "mcp>=1.0.0,<2.0.0"
+pip install "cryptography>=41.0.0"
 pip install mitmproxy>=10.0.0
 pip install PySide6>=6.4.0
 pip install beautifulsoup4>=4.11.0

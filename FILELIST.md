@@ -46,7 +46,11 @@
 | `scanner.py` / `smart_layer_scanner.py` | 兼容扫描入口与智能分层扫描 |
 | `url_guard.py` | 验证 URL 的同源、回环和私网保护 |
 | `config_manager.py` / `proxy_server.py` | 配置管理和代理服务 |
-| `mcp/` | MCP Server 包：`server.py` 提供 stdio/SSE 服务 |
+| `app_profiles.py` | 应用画像（M7）：WordPress / Strapi / Nextcloud |
+| `param_injection.py` | 参数级注入（M2）：路径穿越、截断与数组化写法 |
+| `http_methods.py` | HTTP 方法探测（M3）：OPTIONS Allow、PUT 与 WebDAV |
+| `report_exporter.py` | 报告导出（M5）：html/json/txt 与逐 payload 证据链 |
+| `mcp/` | MCP Server 包：`server.py` 提供 stdio/SSE 服务与 7 个工具 |
 
 ### `payloads/` - Payload 模块
 
@@ -80,14 +84,21 @@
 | `templates/base.html` / `index.html` | 靶场公共模板和入口页 |
 | `templates/level1.html` - `level13.html` | 13 个上传测试关卡 |
 | `uploads/` | 测试上传文件落盘目录（不纳入源文件清单） |
+| `../test_range_v14.py` | v1.4 能力靶场：参数注入、PUT/WebDAV、并发与画像场景 |
+
+### `fingerprint/apps/` - 应用画像
+
+| 文件名 | 说明 |
+| --- | --- |
+| `wordpress.yaml` / `strapi.yaml` / `nextcloud.yaml` | 三个 L5 应用画像：特征、端点、成功判定与豁免清单 |
 
 ### 资源与扩展
 
 | 目录/文件 | 说明 |
 | --- | --- |
 | `plugins/schema.json` | Payload 插件描述 JSON Schema |
-| `assets/icon.png` / `assets/icon.ico` | 应用图标 |
-| `img/` | 项目截图：`main.png`、`res.png`、`scan.png`、`proxy*.png`、`Repeater*.png`、`Intruder.png`、`payload.png`、`bypass.png`、`mcp.png` |
+| `assets/icon.png` / `assets/icon.ico` | 应用图标（双击 EXE、任务栏与窗口标题栏同一 logo） |
+| `img/` | 项目截图：`main.png`、`res.png`、`scan.png`、`proxy*.png`、`Repeater*.png`、`Intruder.png`、`payload.png`、`bypass.png`、`mcp.png`、`about.png` |
 
 ## 使用方法
 
