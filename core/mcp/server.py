@@ -196,6 +196,11 @@ class ScanManager:
         self.log_callbacks = []
         # C5：并发扫描上限；信号量在任务启动时获取，排队中的任务仍可查询/取消。
         self._scan_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_SCANS)
+        # 【修复 P2】保存原始 ScanResult 对象：to_dict() 的 traffic_history 已被
+        # B-2 脱敏（复制出来是残包），逐 payload results 也可能被 to_dict 收窄。
+        # uploadranger_result 的 include_traffic="raw" 与 uploadranger_report 的
+        # 逐 payload 证据都依赖原始对象；与 results 同步 FIFO 淘汰。
+        self._raw_results: Dict[str, Any] = {}
 
     def _bound_tracking(self) -> None:
         """C5：results/progress/tasks 有界——超过 _MAX_TRACKED_TASKS 时 FIFO 淘汰最旧；
@@ -211,6 +216,8 @@ class ScanManager:
             self.progress.pop(next(iter(self.progress)))
         while len(self.results) > _MAX_TRACKED_TASKS:
             self.results.pop(next(iter(self.results)))
+        while len(self._raw_results) > _MAX_TRACKED_TASKS:
+            self._raw_results.pop(next(iter(self._raw_results)))
 
     def emit_log(self, scan_id: str, message: str) -> None:
         # 【修复 P2】任务被 FIFO 淘汰/取消后，扫描线程的迟到回调会让
@@ -279,10 +286,24 @@ class ScanManager:
                     selected_extensions=params.get("selected_extensions"),
                     extra_fields=params.get("extra_fields") or None,
                     verify_ssl=bool(params.get("verify_ssl", True)),
+                    concurrency=params.get("concurrency", 5),  # 【M1】
+                    oob_config=params.get("oob_config"),  # 【M4】
                 )
+                # 【M5】参数快照（Cookie 已由报告导出层统一脱敏，这里只透传）
+                self.progress[scan_id]["params"] = {
+                    "target_url": params.get("target_url"),
+                    "file_param": params.get("file_param", "file"),
+                    "max_payloads": params.get("max_payloads"),
+                    "timeout": params.get("timeout"),
+                    "scan_mode": params.get("scan_mode", "security"),
+                    "concurrency": params.get("concurrency", 5),
+                    "oob_platform": (params.get("oob_config") or {}).get("platform", "none"),
+                }
                 self.progress[scan_id]["percent"] = 100
                 self.progress[scan_id]["message"] = "completed"
                 self.results[scan_id] = {"status": "completed", "result": result.to_dict() if hasattr(result, "to_dict") else result}
+                # 【修复 P2】原始对象另存（流量原样导出 / 报告逐 payload 证据的数据源）
+                self._raw_results[scan_id] = result
                 self.emit_log(scan_id, "扫描完成")
             except asyncio.CancelledError:
                 if scan_id in self.progress:  # 已被 FIFO 淘汰的任务不再写回登记表
@@ -356,11 +377,19 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
         raw_request: Optional[str] = None,
         proxies: Optional[Dict[str, str]] = None,
         verify_ssl: bool = True,
+        concurrency: int = 5,
+        oob_platform: Optional[str] = None,
+        oob_token: Optional[str] = None,
+        oob_api_key: Optional[str] = None,
+        allow_local: bool = False,
     ) -> Dict[str, Any]:
         """启动一次受限文件上传扫描，返回 scan_id。"""
         # C1：安全门禁放最前面——目标命中回环/私网/保留段直接拒绝。
-        if target_url and is_blocked_host(target_url):
-            raise ValueError("目标被安全门禁拦截：target_url 命中回环/私网/保留段地址")
+        # allow_local：仅在授权本地靶场显式开启（与 uploadranger_verify 同语义，
+        # 默认 False 保持对 MCP 客户端的保守姿态）。
+        if target_url and not allow_local and is_blocked_host(target_url):
+            raise ValueError("目标被安全门禁拦截：target_url 命中回环/私网/保留段地址"
+                             "（授权本地靶场请显式传 allow_local=true）")
         if raw_request:
             declared_target = target_url
             parsed = parse_raw_request(raw_request, base_url=declared_target or None)
@@ -381,7 +410,7 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
             headers = parsed.headers
             extra_fields = parsed.form_fields
             # 解析出的有效目标同样要过门禁（Host 头可能指向内网）。
-            if is_blocked_host(target_url):
+            if not allow_local and is_blocked_host(target_url):
                 raise ValueError("目标被安全门禁拦截：raw_request 解析出的 URL 命中回环/私网/保留段地址")
         if not target_url.startswith(("http://", "https://")):
             raise ValueError("target_url 必须使用 http:// 或 https://")
@@ -389,12 +418,37 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
             raise ValueError("max_payloads 必须在 1-1200 范围内")
         if not 1 <= timeout <= 120:
             raise ValueError("timeout 必须在 1-120 秒范围内")
+        # 【M1】并发上限 20（与 AsyncScanner.CONCURRENCY_MAX 一致）
+        # 【修复 P2-5a】并发参数除整数外也接受档位名 conservative/standard/aggressive。
+        if isinstance(concurrency, str):
+            _tier = concurrency.strip().lower()
+            _tier_map = {"conservative": 2, "standard": 5, "aggressive": 15}
+            if _tier in _tier_map:
+                concurrency = _tier_map[_tier]
+        try:
+            concurrency = max(1, min(20, int(concurrency)))
+        except (TypeError, ValueError):
+            raise ValueError("concurrency 必须是 1-20 的整数，或档位名 "
+                             "conservative/standard/aggressive")
+        # 【M4】OOB 配置：platform 必须为 interactsh/ceye/none
+        oob_platform_norm = str(oob_platform or "none").strip().lower()
+        if oob_platform_norm not in ("interactsh", "ceye", "http_catcher", "none"):
+            raise ValueError("oob_platform 仅支持 interactsh/ceye/http_catcher/none")
+        oob_cfg = None
+        if oob_platform_norm != "none":
+            oob_cfg = {
+                "platform": oob_platform_norm,
+                "token": str(oob_token or ""),
+                "api_key": str(oob_api_key or ""),
+            }
         scan_id = await manager.start({
             "target_url": target_url, "file_param": file_param,
             "max_payloads": max_payloads, "timeout": timeout,
             "scan_mode": scan_mode, "selected_extensions": selected_extensions,
             "headers": headers, "cookies": cookies, "proxies": proxies,
             "verify_ssl": bool(verify_ssl),
+            "concurrency": concurrency,
+            "oob_config": oob_cfg,
             "extra_fields": extra_fields or {},
             "raw_request": raw_request,
         })
@@ -406,8 +460,20 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
         return manager.status(scan_id)
 
     @mcp.tool()
-    async def uploadranger_result(scan_id: str) -> Dict[str, Any]:
-        """获取扫描结果；不存在时返回 not_found。"""
+    async def uploadranger_result(
+        scan_id: str,
+        include_traffic: str = "raw",
+    ) -> Dict[str, Any]:
+        """获取扫描结果；不存在时返回 not_found。
+
+        Args:
+            scan_id: 扫描任务 ID
+            include_traffic: traffic_history 输出形态。
+                "raw"（默认）：原样输出（完整请求原文，逐字节 latin-1 重建，
+                    自用取证/复放场景）；
+                "masked"：脱敏版（Cookie/Authorization 等打码，适合分享存档）；
+                "none"：不输出 traffic_history。
+        """
         data = manager.status(scan_id)
         if data.get("status") == "completed" and isinstance(data.get("result"), dict):
             result = data["result"]
@@ -445,6 +511,36 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
             data["result"] = dict(result)
             data["result"]["findings"] = aggregated
             data["result"]["findings_raw"] = raw_findings
+            # 【修复 P2 流量残包】traffic 输出形态可配：raw 时从原始 ScanResult
+            # 对象逐条重建原样可复制版本（to_dict 的脱敏版不再是被唯一选项）。
+            include_traffic = str(include_traffic or "masked").lower()
+            if include_traffic == "none":
+                data["result"].pop("traffic_history", None)
+                data.pop("traffic_history_raw", None)
+            elif include_traffic == "raw":
+                raw_obj = manager._raw_results.get(scan_id)
+                if raw_obj is None:
+                    data["traffic_history_raw_error"] = "原始流量对象已被 FIFO 淘汰，请重新扫描"
+                else:
+                    traffic_raw = []
+                    for log in getattr(raw_obj, "traffic_history", []) or []:
+                        raw_bytes = getattr(log, "request_raw", b"") or b""
+                        resp_bytes = getattr(log, "response_body_bytes", b"") or b""
+                        traffic_raw.append({
+                            "id": getattr(log, "id", 0),
+                            "timestamp": getattr(log, "timestamp", ""),
+                            "method": getattr(log, "method", ""),
+                            "url": getattr(log, "url", ""),
+                            "status_code": getattr(log, "status_code", 0),
+                            "request_headers": getattr(log, "request_headers", ""),
+                            "request_body": getattr(log, "request_body", ""),
+                            "response_headers": getattr(log, "response_headers", ""),
+                            "response_body": getattr(log, "response_body", ""),
+                            "request_raw": raw_bytes.decode("latin-1", errors="replace"),
+                            "response_body_bytes_hex": resp_bytes.hex(),
+                        })
+                    data["traffic_history_raw"] = traffic_raw
+                    data["traffic_history_raw_count"] = len(traffic_raw)
         return data
 
     @mcp.tool()
@@ -483,6 +579,78 @@ def create_server(bearer_token: Optional[str] = None) -> FastMCP:
     async def uploadranger_cancel(scan_id: str) -> Dict[str, Any]:
         """取消正在执行的扫描。"""
         return {"scan_id": scan_id, "cancelled": await manager.cancel(scan_id)}
+
+    @mcp.tool()
+    async def uploadranger_report(
+        scan_id: str,
+        fmt: str = "json",
+        out_dir: Optional[str] = None,
+        mask: bool = False,
+        include_payload_results: bool = True,
+    ) -> Dict[str, Any]:
+        """【M5】导出扫描报告（json/html/txt）；默认原样输出，脱敏为可选项。
+
+        Args:
+            scan_id: 扫描任务 ID
+            fmt: 报告格式 json/html/txt（非法值回退 json）
+            out_dir: 输出目录；缺省写入 ~/.uploadranger/reports/
+            mask: False（默认）=原样导出完整请求原文（自用取证场景）；
+                True=认证材料脱敏（Cookie/Authorization 等打码，适合分享存档）
+            include_payload_results: True=报告含逐 payload 结果明细（每条请求的
+                判定/证据/验证尝试）；False=仅漏洞聚合与流量统计
+        """
+        from ..report_exporter import build_report_payload, export_report
+        # 【E2E 实测修复】`python -m core.mcp.server` 下 `...config` 越过顶层包；
+        # config.py 位于项目根（cwd 即根，sys.path 可达），用绝对导入。
+        from importlib import import_module as _im
+        _REPORT_VERSION = _im("config").VERSION
+        data = manager.status(scan_id)
+        if data.get("status") != "completed":
+            return {"status": data.get("status", "not_found"),
+                    "error": "扫描未完成或不存在，无法导出报告"}
+        result = data.get("result") or {}
+        # 【修复 P2 逐 payload 证据】此前 results 写死 []：MCP 报告只有漏洞聚合与
+        # 状态分布，没有逐 payload 明细。现在优先取原始 ScanResult.results（对象
+        # 本来就是 dict 列表，未经 to_dict 收窄），原始对象被淘汰时回退 to_dict 版。
+        payload_results = []
+        if include_payload_results:
+            raw_obj = manager._raw_results.get(scan_id)
+            if raw_obj is not None:
+                payload_results = list(getattr(raw_obj, "results", []) or [])
+            else:
+                payload_results = list(result.get("results", []) or [])
+        # 结果 dict 的 bytes 字段为 base64（TrafficLog.to_dict），直接进 JSON 报告
+        payload = build_report_payload(
+            target=result.get("target", ""),
+            findings=result.get("findings", []) or [],
+            results=payload_results,
+            traffic_history=result.get("traffic_history", []) or [],
+            scan_params=manager.progress.get(scan_id, {}).get("params", {}),
+            version=_REPORT_VERSION,
+            mask=bool(mask),
+        )
+        out_path = Path.home() / ".uploadranger" / "reports"
+        # 修复 D：out_dir 仅允许落在 ~/.uploadranger/reports 之下（解析后前缀
+        # 校验），与 MCP 只写自家数据目录的安全姿态一致；其他目录一律拒绝。
+        if out_dir:
+            try:
+                requested = Path(out_dir).expanduser().resolve()
+                base = out_path.resolve()
+                if base != requested and base not in requested.parents:
+                    return {"status": "rejected",
+                            "error": "out_dir 必须位于 ~/.uploadranger/reports 之下"
+                                     f"（MCP 报告只允许写入自有数据目录）"}
+                out_path = requested
+            except OSError as path_exc:
+                return {"status": "rejected", "error": f"out_dir 非法: {path_exc}"}
+        out_path.mkdir(parents=True, exist_ok=True)
+        written = export_report(payload, fmt, str(out_path / f"uploadranger_report_{scan_id}"))
+        return {"scan_id": scan_id, "fmt": str(fmt).lower(), "path": written,
+                "masked_auth": bool(mask),
+                "payload_results_included": bool(include_payload_results),
+                "results_count": len(payload_results),
+                "findings_count": payload["summary"]["findings_count"],
+                "total_requests": payload["summary"]["total_requests"]}
 
     return mcp
 

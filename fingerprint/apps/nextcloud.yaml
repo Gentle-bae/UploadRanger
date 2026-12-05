@@ -1,0 +1,41 @@
+# UploadRanger L5 应用画像 — Nextcloud
+# 依据: 上一轮源码审计 (lib/private/Files/FilenameValidator.php /
+# apps/dav/lib/Connector/Sabre/、SabreDAV)。PUT/DAV 上传，Basic/App Token 认证，
+# 无 JSON 响应（201/204 + WebDAV XML）。
+id: nextcloud
+tier: app
+threshold: 0.3
+match:
+  headers:
+    - {pattern: 'x-request-id', weight: 0.15}
+    - {pattern: 'x-opencloudcollective|dav:', weight: 0.3}
+  cookies:
+    - {pattern: 'oc_sessionPassphrase', weight: 0.35}
+    - {pattern: 'oc[0-9a-z]+token', weight: 0.35}
+  html:
+    - {pattern: 'nextcloud', weight: 0.3}
+    - {pattern: 'files_rightclick|filepicker', weight: 0.2}
+upload_profile:
+  endpoints:
+    - {method: PUT, path: /remote.php/dav/files/, file_field: ""}
+    - {method: PUT, path: /remote.php/webdav/, file_field: ""}
+  file_field: ""
+  csrf:
+    mode: none
+  success:
+    kind: status
+    json_fields: []
+    status: [201, 204, 200]
+  verify:
+    url_from: put_location
+    field: ""
+  exempt:
+    - when: mime_rejected
+      action: downgrade
+      reason: FilenameValidator 默认禁 .htaccess/.part 等或 finfo 检测拒绝为预期安全设计
+    - when: image_reencoded
+      action: downgrade
+      reason: 预览生成管线再编码，注入内容不进入持久化存储
+payload_profile:
+  prefer: [php_variant, polyglot_struct, mime_fake]
+  forbid: [htaccess, user_ini]

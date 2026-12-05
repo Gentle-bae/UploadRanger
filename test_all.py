@@ -8,7 +8,6 @@ import sys
 import os
 import tempfile
 
-# 部分环境在加载 QtWebEngine 后，解释器正常收尾会触发子进程异常，导致退出码非 0；成功时用 os._exit 直接结束进程。
 from datetime import datetime
 
 # 颜色输出
@@ -600,6 +599,343 @@ def test_response_viewer_set_response():
         print_error(f"ResponseViewer set_response 测试失败: {e}")
         return False
 
+# ==================== v1.4.0 新能力测试 ====================
+
+def test_param_injection():
+    """【M2】参数级注入：字段发现、变体有界、不盲发"""
+    print_header("参数级注入 (M2)")
+    try:
+        from core.param_injection import (
+            collect_injectable_fields, build_injection_items,
+            build_param_injection_payloads, MAX_INJECTION_ITEMS,
+        )
+
+        # 1. 字段来源：表单 + URL 查询 + 显式字段；reserved 排除 file 本体
+        fields = collect_injectable_fields(
+            form_fields={"save_path": "normal", "_csrf": "abc"},
+            url_query="save_path=normal&x=1",
+            explicit_fields={"save_name": "shell.jpg"},
+            reserved=["file"],
+        )
+        names = {f["name"] for f in fields}
+        assert "save_path" in names and "x" in names and "save_name" in names, names
+        print_success(f"字段收集: {sorted(names)}")
+
+        # 2. 不盲发：无字段 → 空列表 → 0 payload
+        assert collect_injectable_fields(None, "", None) == []
+        empty_payloads = build_param_injection_payloads([], "nonce1")
+        assert empty_payloads == [], "无字段时不应生成注入 payload"
+        print_success("无字段时不生成注入 payload（不盲发）")
+
+        # 3. 变体有界：每字段 6 项，总预算 24
+        items = build_injection_items(fields, max_items=MAX_INJECTION_ITEMS)
+        assert len(items) <= MAX_INJECTION_ITEMS, len(items)
+        modes = {i["mode"] for i in items}
+        assert any(m.startswith("value_traverse") for m in modes), modes
+        assert any(m.startswith("array") for m in modes), modes
+        print_success(f"变体有界: {len(items)} 项 ≤ {MAX_INJECTION_ITEMS}，含取值+数组化")
+
+        # 4. payload 结构：extra_fields_override 存在且内容为无害 nonce 文本
+        payloads = build_param_injection_payloads(fields, "abc123")
+        assert payloads, "有字段时应生成注入 payload"
+        for p in payloads:
+            assert "extra_fields_override" in p and p["extra_fields_override"]
+            content = p["content"]
+            assert b"UploadRanger_abc123" in content
+            assert b"<?php" not in content and b"eval" not in content
+        print_success(f"注入 payload: {len(payloads)} 个，安全模式无害内容 + override 字段")
+        return True
+    except AssertionError as e:
+        print_error(f"参数注入断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"参数注入测试失败: {e}")
+        return False
+
+
+def test_oob_token():
+    """【M4】OOB token：secrets 生成、唯一性、探针构造、未配置跳过"""
+    print_header("OOB 带外验证 (M4)")
+    try:
+        import io
+        import zipfile
+        from core.oob_verifier import OOBVerifier, create_verifier, PLATFORM_NONE
+
+        v = OOBVerifier(platform="interactsh", token="abc123.oast.fun")
+        assert v.is_configured
+
+        # 【P0-2 当前协议】per-token nonce = 13 位 z-base-32（8 字节随机源）
+        _ZB32 = "ybndrfg8ejkmcpqxot1uwisza345h769"
+        tokens = {v.generate_token() for _ in range(500)}
+        assert len(tokens) == 500, "token 必须唯一"
+        assert all(len(t) == 13 and set(t) <= set(_ZB32) for t in tokens), list(tokens)[:3]
+        print_success("token 唯一性 500/500（13 位 z-base-32 nonce）")
+
+        # 探针构造：回调域名 = <correlation><nonce>.<server 域>；无 file:// 无命令
+        tok = v.generate_token()
+        dom = v.domain_for_token(tok)
+        assert dom == f"abc123{tok}.oast.fun", dom
+        svg = v.wrap_svg_xee(tok)
+        assert f"abc123{tok}.oast.fun".encode() in svg and b"file://" not in svg
+        docx = v.wrap_docx_xee(tok)
+        zf = zipfile.ZipFile(io.BytesIO(docx))
+        assert "[Content_Types].xml" in zf.namelist()
+        assert tok.encode() in zf.read("[Content_Types].xml")
+        fetch = v.wrap_svg_remote_image(tok)
+        assert f"svgfetch={tok}".encode() in fetch
+        print_success("SVG XXE / DOCX XXE / SVG 远程引用探针构造正确（无害回连）")
+
+        # 未配置平台 → 静默跳过语义
+        v2 = create_verifier(PLATFORM_NONE)
+        assert not v2.is_configured
+        assert v2.domain_for_token("x") == ""
+        assert b"no oob platform" in v2.wrap_svg_xee("x")
+        print_success("未配置平台时探针降级、is_configured=False（扫描端静默跳过）")
+        return True
+    except AssertionError as e:
+        print_error(f"OOB 断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"OOB 测试失败: {e}")
+        return False
+
+
+def test_report_export():
+    """【M5】报告导出：三种格式可解析、认证材料脱敏"""
+    print_header("报告导出 (M5)")
+    try:
+        import json
+        import tempfile
+        from core.report_exporter import build_report_payload, export_report, mask_auth
+
+        # 脱敏单元
+        text = "Cookie: sessionid=supersecretvalue123456\r\nAuthorization: Bearer abcdef1234567890"
+        masked = mask_auth(text)
+        assert "supersecretvalue123456" not in masked, masked
+        assert "abcdef1234567890" not in masked, masked
+        assert "Cookie:" in masked and "Authorization:" in masked
+        print_success("Cookie/Authorization 头脱敏")
+
+        findings = [{
+            "name": "任意文件上传 (php_shell)", "risk_level": "高危", "confidence": "确定",
+            "url": "http://t.local/upload", "payload": "ur_n1.shell.php",
+            "proof": "危险扩展名文件可访问", "remediation": "白名单",
+            "request_data": "POST /upload HTTP/1.1\r\nCookie: sessionid=secretcookievalue99",
+            "response_data": "HTTP/1.1 200 OK\r\n\r\nok",
+        }]
+        results = [{"filename": "ur_n1.shell.php", "payload_type": "php_shell",
+                    "status_code": 200, "is_success": True, "verified_upload": True,
+                    "verification_attempts": [{"url": "http://t.local/uploads/ur_n1.shell.php",
+                                               "status_code": 200, "nonce_match": True}],
+                    "request_headers": "Cookie: sessionid=secretcookievalue99",
+                    "response_body": "ok"}]
+        payload = build_report_payload(
+            target="http://t.local", findings=findings, results=results,
+            traffic_history=[{"status_code": 200}, {"status_code": 404}],
+            scan_params={"cookies": "sessionid=secretcookievalue99", "concurrency": 5},
+            version="1.4.0", mask=True)
+        assert payload["summary"]["findings_count"] == 1
+        assert payload["summary"]["status_distribution"].get("200") == 1
+        assert "secretcookievalue99" not in json.dumps(payload, ensure_ascii=False)
+        print_success("payload 组装 + 参数快照脱敏")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_json = export_report(payload, "json", f"{tmp}/r.json")
+            data = json.loads(open(p_json, encoding="utf-8").read())
+            assert data["tool_version"] == "1.4.0" and data["findings"]
+            p_html = export_report(payload, "html", f"{tmp}/r")
+            html = open(p_html, encoding="utf-8").read()
+            assert "viewport" in html and "http://t.local" in html
+            p_txt = export_report(payload, "txt", f"{tmp}/r.txt")
+            txt = open(p_txt, encoding="utf-8").read()
+            assert "漏洞发现" in txt and "ur_n1.shell.php" in txt
+            assert "secretcookievalue99" not in html and "secretcookievalue99" not in txt
+        print_success("json 可解析 / html 含视口与目标 / txt 含发现，全部脱敏")
+        return True
+    except AssertionError as e:
+        print_error(f"报告导出断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"报告导出测试失败: {e}")
+        return False
+
+
+def test_app_profiles():
+    """【M7】应用画像：YAML 加载、被动匹配、豁免清单"""
+    print_header("应用画像 (M7)")
+    try:
+        from core.app_profiles import load_app_profiles, match_app_profile, evaluate_exempt
+
+        profiles = load_app_profiles()
+        ids = {p.id for p in profiles}
+        assert {"wordpress", "strapi", "nextcloud"} <= ids, ids
+        print_success(f"YAML 画像加载: {sorted(ids)}")
+
+        class MockResp:
+            headers = {"Set-Cookie": "wordpress_logged_in_abc=admin; wp-settings-1=1",
+                       "Content-Type": "text/html"}
+            text = '<html><body><script src="/wp-content/themes/a.js"></script>wp-includes</body></html>'
+            status_code = 200
+
+        prof, conf, evid = match_app_profile(profiles, "http://t.local/", MockResp())
+        assert prof is not None and prof.id == "wordpress", (prof, conf)
+        assert conf >= prof.threshold and evid, (conf, evid[:2])
+        assert prof.file_field == "file" and "source_url" in prof.success_fields
+        print_success(f"WordPress 画像命中 (置信度 {conf:.2f}, 证据 {len(evid)} 条)")
+
+        class StrapiResp:
+            headers = {}
+            text = '{"error":{"name":"ValidationError","message":"mime type not allowed"}}'
+            status_code = 400
+
+        prof2, conf2, _ = match_app_profile(profiles, "http://t.local/", StrapiResp())
+        assert prof2 is not None and prof2.id == "strapi", (prof2, conf2)
+        assert prof2.file_field == "files"
+        print_success(f"Strapi 画像命中 (置信度 {conf2:.2f})")
+
+        class NCResp:
+            headers = {"Set-Cookie": "oc_sessionPassphrase=abc; oc8token=xyz"}
+            text = "<html>Nextcloud hub</html>"
+            status_code = 200
+
+        prof3, conf3, _ = match_app_profile(profiles, "http://t.local/", NCResp())
+        assert prof3 is not None and prof3.id == "nextcloud", (prof3, conf3)
+        rule = evaluate_exempt(prof3, "mime_rejected")
+        assert rule and rule["action"] == "downgrade" and rule["reason"]
+        print_success(f"Nextcloud 画像命中 + 豁免规则可评估（mime_rejected→降级）")
+        return True
+    except AssertionError as e:
+        print_error(f"应用画像断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"应用画像测试失败: {e}")
+        return False
+
+
+def test_http_methods():
+    """【M3】OPTIONS/PUT/WebDAV 解析"""
+    print_header("HTTP 方法与 WebDAV (M3)")
+    try:
+        from core.http_methods import (
+            parse_options_response, parse_dav_multistatus,
+            build_put_target, extract_put_location,
+        )
+
+        info = parse_options_response(200, {"Allow": "get, POST,put ", "DAV": "1, 2"})
+        assert info["put_supported"] and info["dav"], info
+        assert set(info["allow"]) == {"GET", "POST", "PUT"}, info["allow"]
+        info2 = parse_options_response(200, {"Allow": "GET, POST"})
+        assert not info2["put_supported"] and not info2["dav"]
+        print_success("OPTIONS Allow/DAV 解析")
+
+        xml = (b'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
+               b'<d:response><d:href>/dav/a.txt</d:href></d:response>'
+               b'<d:response><d:error><d:code>403</d:code>'
+               b'<d:responsedescription>forbidden</d:responsedescription></d:error></d:response>'
+               b'</d:multistatus>')
+        parsed = parse_dav_multistatus(xml)
+        assert parsed["ok"] and parsed["hrefs"] == ["/dav/a.txt"], parsed
+        assert parsed["error_code"] == "403" and parsed["error_message"] == "forbidden"
+        assert parse_dav_multistatus(b"not xml")["ok"] is False
+        print_success("207 Multi-Status href/d:error 解析（非 XML 安全回退）")
+
+        put_url = build_put_target("http://t/dav/", "../etc/passwd.php")
+        assert ".." not in put_url, put_url
+        loc = extract_put_location("http://t/dav/x.txt", {"Location": "/dav/x.txt"}, 201)
+        assert loc == "http://t/dav/x.txt", loc
+        loc2 = extract_put_location("http://t/dav/y.txt", {}, 207, xml)
+        assert loc2 is not None and "a.txt" in loc2, loc2
+        print_success("PUT 目标穿越清洗 + Location/207 href 推断")
+        return True
+    except AssertionError as e:
+        print_error(f"HTTP 方法断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"HTTP 方法测试失败: {e}")
+        return False
+
+
+def test_concurrency_consistency():
+    """【M1】并发结果一致性：串行 vs 并发同判定集 + log_id 唯一 + 参数归一化"""
+    print_header("并发池一致性 (M1)")
+    try:
+        import threading
+        import time as _time
+        from core.async_scanner import AsyncScanner, normalize_concurrency, CONCURRENCY_TIERS
+
+        # 参数归一化
+        assert normalize_concurrency("conservative") == 5
+        assert normalize_concurrency("aggressive") == 20
+        assert normalize_concurrency(99) == 20
+        assert normalize_concurrency(0) == 1
+        assert normalize_concurrency("bogus") == 5
+        print_success("并发档位归一化（档位名/整数/越界/非法值）")
+
+        # 内联靶场：threading 起独立端口
+        from test_range_v14 import app as range_app
+        port = 5021
+        server_thread = threading.Thread(
+            target=lambda: range_app.run(host="127.0.0.1", port=port, debug=False,
+                                         use_reloader=False),
+            daemon=True)
+        server_thread.start()
+        base = f"http://127.0.0.1:{port}"
+        deadline = _time.time() + 10
+        import urllib.request as _ur
+        while _time.time() < deadline:
+            try:
+                _ur.urlopen(base + "/", timeout=1)
+                break
+            except Exception:
+                _time.sleep(0.2)
+
+        async def _run(conc, limit=14):
+            s = AsyncScanner()
+            res = await s.scan(target_url=base + "/m1_basic", file_param="file",
+                               max_payloads=limit, use_fingerprint=False,
+                               strategy_mode="full", concurrency=conc,
+                               use_put_probe=False, use_app_profiles=False,
+                               timeout=15)
+            return s, res
+
+        import asyncio
+        async def _both():
+            s1, r1 = await _run(1)
+            s5, r5 = await _run(5)
+            return s1, r1, s5, r5
+
+        s1, r1, s5, r5 = asyncio.run(_both())
+
+        # 判定集一致：同为 full 模式、同词库计划数，成功/失败判定不因并发而改变
+        assert r1.stats.get("payloads_planned") == r5.stats.get("payloads_planned"), (
+            r1.stats.get("payloads_planned"), r5.stats.get("payloads_planned"))
+        tested1 = r1.stats.get("payloads_tested", 0)
+        tested5 = r5.stats.get("payloads_tested", 0)
+        assert tested1 == tested5, (tested1, tested5)
+        # 判定集一致：同为 full 模式、同词库计划数，发现类型集合一致。
+        # 文件名含每轮唯一 nonce 与随机后缀，跨轮不可比，故按发现名称比较。
+        names1 = sorted(f.name for f in r1.findings)
+        names5 = sorted(f.name for f in r5.findings)
+        assert names1 == names5, f"串行/并发发现不一致: {names1} vs {names5}"
+        assert len(names1) == len(r1.findings)
+        print_success(f"串行 vs 并发: 计划/已测一致（{tested1}），发现集一致（{len(names1)}）")
+
+        # log_id 唯一性（并发不撞号）：两轮扫描总流量 id 各自单调唯一
+        ids1 = [t["id"] for t in r1.to_dict()["traffic_history"]]
+        ids5 = [t["id"] for t in r5.to_dict()["traffic_history"]]
+        assert len(ids1) == len(set(ids1)), "串行轮 log_id 重复"
+        assert len(ids5) == len(set(ids5)), "并发轮 log_id 重复"
+        assert len(ids5) > 0, "并发轮流量日志为空（traffic_history 未填充）"
+        print_success(f"log_id 唯一性（串行 {len(ids1)} 条 / 并发 {len(ids5)} 条）")
+        return True
+    except AssertionError as e:
+        print_error(f"并发一致性断言失败: {e}")
+        return False
+    except Exception as e:
+        print_error(f"并发一致性测试失败: {e}")
+        return False
+
+
 # ==================== 主函数 ====================
 
 def main():
@@ -628,6 +964,13 @@ def main():
         ("文件操作", test_file_operations),
         ("ResponseViewer 核心方法", test_response_viewer_core),
         ("ResponseViewer set_response", test_response_viewer_set_response),
+        # v1.4.0 新能力
+        ("参数级注入 (M2)", test_param_injection),
+        ("OOB 带外验证 (M4)", test_oob_token),
+        ("报告导出 (M5)", test_report_export),
+        ("应用画像 (M7)", test_app_profiles),
+        ("HTTP 方法与 WebDAV (M3)", test_http_methods),
+        ("并发池一致性 (M1)", test_concurrency_consistency),
     ]
     
     # 运行测试
@@ -671,7 +1014,8 @@ def main():
     return code
 
 if __name__ == "__main__":
+    # 【修复 P1-4】此前用 os._exit 强杀绕关闭崩溃（P0-1 的 QProxyStyle 析构问题），
+    # 但退出阶段仍偶发 access violation（后台线程未收尾）。P0-1 修复后
+    # Qt 正常收尾不再崩溃，恢复标准退出路径（退出码 = main() 返回值）。
     _code = main()
-    if _code == 0:
-        os._exit(0)
     sys.exit(_code)

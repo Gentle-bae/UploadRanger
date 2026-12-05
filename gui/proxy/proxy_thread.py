@@ -40,7 +40,10 @@ class ProxyThread(QThread):
         self._lock = threading.Lock()
         # 【修复 P1】初始拦截态暂存：_toggle_proxy 在 addon 创建前调 set_intercept，
         # 旧实现直接空操作导致"关闭拦截启动"实际仍拦截 30s（客户端先超时）
-        self._pending_intercept = True
+        # 【修复 P1-2】初始拦截态必须与 GUI 复选框默认（未勾选）一致。
+        # 此前默认 True：GUI 显示未拦截，实际 addon 把全部请求扣住等放行，
+        # 表现为"代理启动后第一个请求超时"。
+        self._pending_intercept = False
 
     def set_intercept(self, enabled: bool):
         """设置是否拦截（addon 尚未创建时暂存，run_proxy 创建后补应用）"""

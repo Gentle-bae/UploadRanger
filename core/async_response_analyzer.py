@@ -83,8 +83,14 @@ class AsyncResponseAnalyzer:
         "文件类型错误", "extension not allowed", "unsupported"
     ]
     
-    def analyze_upload_response(self, response: Any, filename: str) -> Dict:
-        """分析上传响应 - 证据分层 + 冲突裁决"""
+    def analyze_upload_response(self, response: Any, filename: str,
+                                json_success_hints: Optional[List[str]] = None) -> Dict:
+        """分析上传响应 - 证据分层 + 冲突裁决
+
+        json_success_hints: 【M7】应用画像提供的 JSON 成功字段名列表
+        （如 WordPress source_url / Strapi url），字段有值视为强成功证据；
+        未提供时行为与 v1.3.0 完全一致。
+        """
         result = {
             "success_probability": 0,
             "path_leaked": None,
@@ -174,6 +180,16 @@ class AsyncResponseAnalyzer:
             if server_filename:
                 result["server_filename"] = server_filename
                 reasons.append(f"发现服务端保存名: {server_filename}")
+
+            # 【M7】画像 JSON 成功字段提示（字段有值 = 强成功证据 + 路径候选）
+            for hint in (json_success_hints or []):
+                hint_val = data.get(hint)
+                if isinstance(hint_val, str) and hint_val.strip():
+                    score += 45
+                    has_strong_success = True
+                    reasons.append(f"画像成功字段 {hint} 有值")
+                    if not result.get("path_leaked"):
+                        result["path_leaked"] = hint_val.strip()
         
         # 【修复】先提取HTML中的服务端文件名
         html_server_filename = self._extract_server_filename_from_html(text)
@@ -286,7 +302,10 @@ class AsyncResponseAnalyzer:
         
         # 5. 路径提取（基于类型差异化计分）
         # Use original HTML for path extraction so we can detect src/href references.
-        result["path_leaked"] = self._extract_path(text, filename)
+        # 【M7】画像已提供 path_leaked（如 source_url）时不覆盖。
+        _extracted_path = self._extract_path(text, filename)
+        if not result.get("path_leaked"):
+            result["path_leaked"] = _extracted_path
         if result["path_leaked"]:
             leaked = result["path_leaked"].strip()
             if self._looks_like_file_resource(leaked):

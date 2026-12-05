@@ -197,51 +197,57 @@ class AsyncHTTPClient:
         return ""
     
     def _log_traffic(self, response: httpx.Response, request_body: bytes = b"") -> Optional[TrafficLog]:
-        """记录流量日志"""
+        """记录流量日志
+
+        【修复 v1.4.0】计数与 TrafficLog 创建不再依赖 log_callback 是否设置：
+        v1.3.0 起 log_callback 缺席时本方法直接返回，导致 engine.request_counter
+        不含 engine 路径请求（验证 GET/OPTIONS/PUT）、traffic_history 缺失，
+        total_requests 严重失真。现始终计数并创建 TrafficLog（供
+        scan_result.traffic_history 汇聚），回调仅在设置时分发。
+        """
+        self.request_counter += 1
+
+        # 格式化请求头
+        req_headers = "\n".join([f"{k}: {v}" for k, v in response.request.headers.items()])
+        res_headers = "\n".join([f"{k}: {v}" for k, v in response.headers.items()])
+
+        # 处理请求体 - 显示完整内容
+        req_body = self._format_request_body(request_body)
+
+        # 处理响应体 - 显示完整内容
+        res_body = self._format_response_body(response.text, response.content)
+
+        # 【修复 P2】字节字段统一 1MB 封顶：文本已截 32KB，但 bytes/raw 字段
+        # 无上限，大响应全量驻留内存（TrafficLog 每条都进 GUI 队列）。
+        _BYTES_CAP = 1_048_576
+        _resp_bytes = response.content or b""
+        if len(_resp_bytes) > _BYTES_CAP:
+            _resp_bytes = _resp_bytes[:_BYTES_CAP]
+        _req_raw = (
+            f"{response.request.method} {response.request.url.raw_path.decode('ascii', errors='replace')} HTTP/1.1\r\n".encode("latin-1")
+            + "\r\n".join(f"{k}: {v}" for k, v in response.request.headers.items()).encode("latin-1", errors="replace")
+            + b"\r\n\r\n" + request_body
+        )
+        if len(_req_raw) > _BYTES_CAP:
+            _req_raw = _req_raw[:_BYTES_CAP]
+
+        log = TrafficLog(
+            id=self.request_counter,
+            timestamp=datetime.now().strftime("%H:%M:%S"),
+            method=response.request.method,
+            url=str(response.request.url),
+            status_code=response.status_code,
+            request_headers=req_headers,
+            request_body=req_body,
+            response_headers=res_headers,
+            response_body=res_body,
+            response_body_bytes=_resp_bytes,
+            request_raw=_req_raw,
+        )
+        self.last_traffic_log = log
         if self.log_callback:
-            self.request_counter += 1
-            
-            # 格式化请求头
-            req_headers = "\n".join([f"{k}: {v}" for k, v in response.request.headers.items()])
-            res_headers = "\n".join([f"{k}: {v}" for k, v in response.headers.items()])
-            
-            # 处理请求体 - 显示完整内容
-            req_body = self._format_request_body(request_body)
-
-            # 处理响应体 - 显示完整内容
-            res_body = self._format_response_body(response.text, response.content)
-
-            # 【修复 P2】字节字段统一 1MB 封顶：文本已截 32KB，但 bytes/raw 字段
-            # 无上限，大响应全量驻留内存（TrafficLog 每条都进 GUI 队列）。
-            _BYTES_CAP = 1_048_576
-            _resp_bytes = response.content or b""
-            if len(_resp_bytes) > _BYTES_CAP:
-                _resp_bytes = _resp_bytes[:_BYTES_CAP]
-            _req_raw = (
-                f"{response.request.method} {response.request.url.raw_path.decode('ascii', errors='replace')} HTTP/1.1\r\n".encode("latin-1")
-                + "\r\n".join(f"{k}: {v}" for k, v in response.request.headers.items()).encode("latin-1", errors="replace")
-                + b"\r\n\r\n" + request_body
-            )
-            if len(_req_raw) > _BYTES_CAP:
-                _req_raw = _req_raw[:_BYTES_CAP]
-
-            log = TrafficLog(
-                id=self.request_counter,
-                timestamp=datetime.now().strftime("%H:%M:%S"),
-                method=response.request.method,
-                url=str(response.request.url),
-                status_code=response.status_code,
-                request_headers=req_headers,
-                request_body=req_body,
-                response_headers=res_headers,
-                response_body=res_body,
-                response_body_bytes=_resp_bytes,
-                request_raw=_req_raw,
-            )
-            self.last_traffic_log = log
             self.log_callback(log)
-            return log
-        return None
+        return log
     
     async def upload_file(self, 
                           url: str, 

@@ -10,3 +10,6 @@ PySide6>=6.4.0
 certifi>=2023.0.0
 mitmproxy>=10.0.0
 chardet>=5.0.0
+PyYAML>=6.0.1
+Flask>=3.0.0
+cryptography>=41.0.0

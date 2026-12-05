@@ -25,13 +25,6 @@ from .syntax_highlighter import HTTPHighlighter
 from .repeater_widget import global_proxy_mounts
 
 
-class _NoFocusStyle(QProxyStyle):
-    def drawPrimitive(self, element, option, painter, widget=None):
-        if element == QStyle.PE_FrameFocusRect:
-            return
-        super().drawPrimitive(element, option, painter, widget)
-
-
 class SortableTableWidgetItem(QTableWidgetItem):
     """【新增】支持数值排序的表格项"""
     def __lt__(self, other):
@@ -821,7 +814,8 @@ class IntruderTab(QWidget):
         self.results_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.results_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.results_table.customContextMenuRequested.connect(self._show_results_menu)
-        self.results_table.setStyle(_NoFocusStyle(self.results_table.style()))
+        # 【修复 P0-1】不再对控件套 QProxyStyle（关闭窗口时 Qt 析构顺序导致原生
+        # 崩溃 0xC0000409/SIGSEGV）；去焦点框用下方 QSS 的 item:focus outline:0。
         self.results_table.itemClicked.connect(self._show_result_detail)
         
         # 【新增】启用排序功能

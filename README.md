@@ -22,13 +22,19 @@
 - **Payload生成器**：支持WebShell、Polyglot等多种载荷生成
   ![Payload生成器](img/payload.png)
 - **暗色主题**：现代化 UI 设计，长时间使用不疲劳
-- **MCP 服务集成**：内置可控 MCP Server，支持 stdio 与 SSE；提供 `uploadranger_scan/status/result/logs/verify/cancel` 工具，配置 JSON 可直接复制到 MCP 客户端
+- **并发扫描**：保守 / 标准 / 激进三档并发池，自适应早停、断点续扫、失败熔断在并发下保持不变
+- **参数级注入**：表单确认存在附加字段时才触发 `../`、`%00`、尾部点空格与数组化注入，不盲发
+- **PUT / WebDAV 探测**：OPTIONS Allow 头解析、raw-body PUT 模板、207 多状态响应解析
+- **OOB 带外验证**：interactsh / 通用 http_catcher 回调，命中作为独立证据
+- **报告导出**：GUI 与 MCP 均可导出 html/json/txt 报告，含逐 payload 证据与验证链；认证材料默认原样，可选脱敏
+- **应用画像**：WordPress / Strapi / Nextcloud 画像自动调整上传端点、file 字段与成功判定
+- **MCP 服务集成**：内置可控 MCP Server，支持 stdio 与 SSE；提供 `uploadranger_scan/status/result/logs/verify/cancel/report` 工具，配置 JSON 可直接复制到 MCP 客户端
   ![MCP 服务界面](img/mcp.png)
 ![关于界面](img/about.png)
 
-## 安全与可信度说明（v1.2.0）
+## 安全与可信度说明（v1.4.0）
 
-> 以下内容基于 v1.1.1 与 v1.2.0 的代码差异审计。
+> 以下原则自 v1.2.0 确立；v1.4.0 的新增能力没有改变这些边界：OOB 回调命中只作为独立证据类型（不替代同源访问验证）；参数级注入仅在表单确认存在该字段时触发；智能优选只重排内置词库、不挤占探针组；报告认证材料默认原样导出、可选脱敏。
 
 **结果判定原则**：
 
@@ -43,12 +49,13 @@
 
 ```mermaid
 graph TD
-    A[用户输入 URL 或导入 Raw 请求] --> B[预检：指纹与上传表单]
+    A[用户输入 URL 或导入 Raw 请求] --> B[预检：环境指纹与应用画像]
     B --> C[仅接受同源的自动发现上传地址]
-    C --> D[选择模式、策略、后缀与 Payload 上限]
-    D --> E[生成并排序 Payload]
-    E --> F{请求发送方式}
-    F -->|普通上传| G[RawHTTPClient]
+    C --> D[选择模式、策略、并发档位、后缀与 Payload 上限]
+    D --> E[生成并排序 Payload（画像 prefer/forbid）]
+    E --> E2[并发池启动：三档速率，失败熔断]
+    E2 --> F{请求发送方式}
+    F -->|普通上传| G[RawHTTPClient 每请求 clone]
     F -->|Raw 请求模板| H[RequestTemplate/Builder + httpx]
     G --> I[接收响应]
     H --> I
@@ -56,9 +63,12 @@ graph TD
     J --> K{是否有上传证据?}
     K -->|候选| L[同源访问验证]
     L -->|内容匹配| M[确认上传]
-    M --> N[可选执行验证]
+    M --> N[可选执行验证：渲染探针 / PUT]
+    N --> P[扩展探测：参数注入 / WebDAV / OOB 回调]
     K -->|无证据| O[记录失败/待确认]
-    
+    P --> Q[停止后续扫：从保存的 Payload 序号继续]
+    Q --> R[导出报告：html/json/txt 含逐 payload 证据]
+
     style M fill:#90EE90,stroke:#333
     style O fill:#FFB6C1,stroke:#333
 ```
@@ -67,15 +77,17 @@ graph TD
 
 ```mermaid
 graph LR
-    A[内置 Payload 与自定义模板] --> B[环境指纹/后缀策略]
+    A[内置 Payload 与自定义模板] --> B[环境指纹与画像策略]
     B --> C[过滤、排序、智能跳过]
-    C --> D[模板化 multipart 构造]
+    C --> C2[稳定区 polyglot 构造：上传前后字节对比]
+    C2 --> D[模板化 multipart 构造]
     D --> E[按优先级测试]
-    
+
     F[WebShell] --> A
     G[双扩展名] --> A
     H[Polyglot/魔法字节] --> A
     I[自定义请求模板] --> A
+    J[参数级注入探针] --> A
 ```
 
 ### 响应分析流程
@@ -108,10 +120,12 @@ graph TD
     O --> Q{同源访问或执行证据}
     Q -->|访问成功| R[已确认上传]
     Q -->|执行成功| S[执行确认]
+    Q -->|OOB 回调命中| T[OOB 独立证据]
     Q -->|失败| P[保留为未确认信号]
-    
+
     style R fill:#90EE90,stroke:#333
     style S fill:#FF8C00,stroke:#333
+    style T fill:#FF8C00,stroke:#333
     style P fill:#FFB6C1,stroke:#333
 ```
 
@@ -119,12 +133,18 @@ graph TD
 
 | 组件 | 描述 | 关键功能 |
 |------|------|----------|
-| **RawHTTPClient** | 字节级HTTP客户端 | 完全控制multipart boundary，支持filename编码绕过 |
+| **RawHTTPClient** | 字节级HTTP客户端 | 完全控制multipart boundary，支持filename编码绕过；并发下每请求 clone |
+| **AsyncScanner 并发池** | 扫描主循环 | Semaphore 三档并发、失败熔断、断点续扫、自适应早停 |
 | **SmartAnalyzer** | 三级响应分析器 | 状态码权重+关键词匹配+路径提取+置信度打分 |
 | **EnvironmentFingerprinter** | 环境指纹识别 | 自动识别Web服务器、OS、语言，动态调整Payload策略 |
+| **AppProfile（M7）** | 应用画像 | WordPress/Strapi/Nextcloud：端点、file 字段、成功判定与豁免清单 |
+| **ParamInjection（M2）** | 参数级注入 | 表单字段确认后的路径穿越/截断/数组化注入 |
+| **HTTPMethods（M3）** | PUT/WebDAV | OPTIONS Allow 解析、raw-body PUT、207 多状态解析 |
+| **OOBVerifier（M4）** | 带外验证 | interactsh（线上协议）与通用 http_catcher 回调轮询 |
+| **ReportExporter（M5）** | 报告导出 | html/json/txt，逐 payload 证据链，认证材料可选脱敏 |
 | **RequestTemplate/Builder** | 请求模板子系统 | 从 Raw 请求解析 multipart，支持自定义字段、边界和 payload 变异 |
 | **URL Guard** | 验证安全边界 | 同源、私网、回环和跨域凭证保护 |
-| **MCP Server** | MCP 集成服务 | stdio/SSE、异步任务、状态/结果/取消/验证工具 |
+| **MCP Server** | MCP 集成服务 | stdio/SSE、异步任务、状态/结果/取消/验证/报告工具 |
 | **Payload Registry** | Payload注册中心 | 绕过技术、WebShell、Polyglot、魔法字节与智能排序 |
 
 ## 安装
@@ -184,13 +204,15 @@ python main.py
    - 设置密码（默认 ant）
    - 选择Shell类型：基础eval、Base64免杀、冰蝎兼容、蚁剑兼容
 4. 选择需要测试的后缀文件类型
-5. 选择扫描策略：
+5. 选择扫描策略与并发档位：
    - **自适应**：结合环境指纹排序；同一后缀完成真实验证后，跳过该后缀剩余低优先级项
    - **全量**：不做同后缀早停，完整测试编排后的 Payload
-   - **仅自定义**：只使用“自定义 Payload”对话框中配置的条目
-6. （可选）点击“自定义 Payload”配置名称、文件名、Content-Type 和文本内容；配置会传入扫描工作线程和异步扫描器
+   - **仅自定义**：只使用“自定义载荷”对话框中配置的条目
+   - **并发**：保守(5) / 标准(10) / 激进(20) 三档；目标或网络不稳定时用保守档
+6. （可选）点击“自定义载荷”配置名称、文件名、Content-Type 和文本内容；配置会传入扫描工作线程和异步扫描器
 7. 点击"开始扫描"
 8. 查看上传尝试、已验证上传、漏洞详情及流量证据
+9. 扫描完成后可点「导出报告」：html/json/txt，含逐 payload 证据与验证链；认证材料默认原样导出，弹窗中可选脱敏
 
 #### 扫描进度、停止与继续
 
@@ -283,14 +305,15 @@ python main.py
 
 SSE 模式使用 `http://127.0.0.1:4554/sse`（端口可在界面调整）。源码模式的 stdio 配置由界面按当前安装位置生成；打包 EXE 则直接以 `UploadRanger.exe --mcp-server --transport stdio` 启动，不依赖开发者绝对路径。目录版与单文件版都会打入 MCP 所需模块。MCP 工具包括：
 
-- `uploadranger_scan`：启动异步上传扫描，支持 Raw 请求、请求头、Cookie、自定义字段、代理、Payload 上限和后缀集合；
+- `uploadranger_scan`：启动异步上传扫描，支持 Raw 请求、请求头、Cookie、自定义字段、代理、Payload 上限和后缀集合；`concurrency` 可传档位名（conservative/standard/aggressive）或 1–20；`oob_platform/oob_token/oob_api_key` 接入带外验证；本地靶场需显式 `allow_local=true`；
 - `uploadranger_status`：查询任务状态、百分比进度、当前阶段和增量日志；
-- `uploadranger_result`：获取聚合后的报告结果、`findings_raw` 原始证据、请求/响应取证和流量历史；
+- `uploadranger_result`：获取聚合后的报告结果、`findings_raw` 原始证据、请求/响应取证和流量历史；`include_traffic` 默认 `raw`（原样可复制），可选 `masked` 或 `none`；
 - `uploadranger_logs`：获取 MCP 任务调用日志，GUI 也会实时同步显示；
 - `uploadranger_verify`：验证已知上传 URL 的访问/执行证据；
-- `uploadranger_cancel`：取消任务。
+- `uploadranger_cancel`：取消任务；
+- `uploadranger_report`：导出 html/json/txt 报告到 `~/.uploadranger/reports/`，`include_payload_results=True` 附逐 payload 证据链，`mask=False` 原样导出。
 
-这 6 个工具构成完整的“扫 → 查 → 取 → 记 → 验 → 撤”闭环：扫描、查询进度、取得结果、查看日志、验证证据、取消任务。
+这 7 个工具构成完整的“扫 → 查 → 取 → 记 → 验 → 撤 → 报”闭环：扫描、查询进度、取得结果、查看日志、验证证据、取消任务、导出报告。
 
 服务默认关闭，停止时会回收子进程树。stdio 配置中的路径不会写死为开发者目录，每个用户均按自己的安装位置生成。
 
@@ -430,13 +453,22 @@ UploadRanger/
 - **lxml**: XML/HTML 解析
 - **Pillow**: 图像处理
 
-## 更新说明（v1.3.0）
+## 更新说明（v1.4.0）
 
-当前版本：**v1.3.0**。
+当前版本：**v1.4.0**。
 
-> **v1.3.0** 基于 2026-11-05 全量代码审计（60+ 项发现）整改：修复 Polyglot payload 全量失效与执行证据链断裂、MCP 服务端加固、上游代理转发（Issue #8，支持 HTTP/SOCKS5）、请求按 payload 类型自动变化、智能后缀优选、GUI 稳定性与性能修复。详见 [CHANGELOG.md](CHANGELOG.md)。
+> **v1.4.0** 在 v1.3.0 的可信扫描基线上补齐并发扫描引擎与扩展探测能力：
+> - **并发扫描**：conservative / standard / aggressive 三档并发池，自适应早停、断点续扫、失败熔断在并发下保持不变（并发 20 × 1200 payload 实测 0 失败）。
+> - **参数级注入**：表单确认存在该字段才触发 `../`、`%00`、尾部点空格与数组化注入，不盲发。
+> - **PUT / OPTIONS / WebDAV**：Allow 头解析、raw-body PUT 模板、207 多状态解析；不支持的目标不再重复发送全量 POST。
+> - **OOB 带外验证**：interactsh（按当前线上协议）与通用 http_catcher，命中作为独立证据。
+> - **报告导出**：GUI 与 MCP 均可导出 html/json/txt，含逐 payload 证据与验证链；认证材料默认原样、可选脱敏。
+> - **应用画像**：WordPress / Strapi / Nextcloud 画像自动调整上传端点、字段与成功判定。
+> - **稳定性（Windows 实测验收 16 项）**：修复关闭窗口原生崩溃（根因：对单个控件套 QProxyStyle 的两处 setStyle）、停止后续扫漏洞重复、MCP 报告缺逐 payload 证据、代理拦截开关无效、WebDAV 405 风暴、目标地址缺协议头直接开扫等；详见 [CHANGELOG.md](CHANGELOG.md)。
 
-历史版本 v1.2.0 更新包含：
+历史版本 v1.3.0 基于 2026-11-05 全量代码审计（60+ 项发现）整改：修复 Polyglot payload 全量失效与执行证据链断裂、MCP 服务端加固、上游代理转发（Issue #8，支持 HTTP/SOCKS5）、请求按 payload 类型自动变化、智能后缀优选、GUI 稳定性与性能修复。
+
+更早的历史更新包含：
 - **双模式扫描系统**：安全测试模式（上传无害内容）和渗透测试模式（上传WebShell）
 - **自定义WebShell密码**：渗透测试模式下可自定义密码和Shell类型
 - **智能策略扫描**：新增自适应、全量和仅自定义策略；自适应仅在真实验证成功后跳过同后缀剩余候选

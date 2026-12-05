@@ -69,14 +69,6 @@ class _HexTable(QTableWidget):
         QApplication.clipboard().setText("\n".join(lines))
 
 
-class _NoFocusStyle(QProxyStyle):
-    def drawPrimitive(self, element, option, painter, widget=None):
-        # Suppress focus rectangle drawn by style.
-        if element == QStyle.PE_FrameFocusRect:
-            return
-        super().drawPrimitive(element, option, painter, widget)
-
-
 class ResponseViewerWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -189,8 +181,8 @@ class ResponseViewerWidget(QWidget):
         # Render 标签时才真正创建；此前的 set_response 存 pending，创建后自动渲染。
         self._render_lazy_created = False
         _render_host = QWidget()
-        _render_host_lay = QVBoxLayout(_render_host)
-        _render_host_lay.setContentsMargins(0, 0, 0, 0)
+        self._render_host_lay = QVBoxLayout(_render_host)
+        self._render_host_lay.setContentsMargins(0, 0, 0, 0)
         self._render_host_label = QLabel("Render 视图将在首次切换到此标签时加载")
         self._render_host_label.setAlignment(Qt.AlignCenter)
         self._render_host_label.setStyleSheet(f"""
@@ -200,7 +192,7 @@ class ResponseViewerWidget(QWidget):
                 padding: 20px;
             }}
         """)
-        _render_host_lay.addWidget(self._render_host_label)
+        self._render_host_lay.addWidget(self._render_host_label)
         self._render_host = _render_host
         self.render_view = None
         self.render_placeholder = None
@@ -247,7 +239,8 @@ class ResponseViewerWidget(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.hex_table.setFont(QFont("Consolas", 10))
-        self.hex_table.setStyle(_NoFocusStyle(self.hex_table.style()))
+        # 【修复 P0-1】不再对控件套 QProxyStyle（关闭窗口时 Qt 析构顺序导致原生
+        # 崩溃 0xC0000409/SIGSEGV）；去焦点框用下方 QSS 的 item:focus outline:0。
         # 【新增】应用暗色主题到 Hex 表格
         self.hex_table.setStyleSheet(f"""
             QTableWidget {{

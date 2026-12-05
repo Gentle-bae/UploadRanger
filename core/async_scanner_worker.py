@@ -47,6 +47,11 @@ class AsyncScannerWorker(QThread):
         resume_order_sig="",  # 【新增】断点续扫的 payload 顺序签名（错位防护）
         verify_ssl=True,  # 【新增】TLS 证书校验开关（自签名/证书链不完整靶场需关闭）
         log_id_base=0,  # 【新增】流量日志 id 起始偏移（续扫续号防撞号）
+        initial_finding_keys=None,  # 【P2-1】上段已报漏洞键，续扫跨段去重
+        concurrency=5,  # 【M1】并发池档位（conservative/standard/aggressive 或整数）
+        oob_config=None,  # 【M4】带外验证配置 {platform, token, api_key}
+        use_app_profiles=True,  # 【M7】L5 应用画像匹配开关
+        use_put_probe=True,  # 【M3】OPTIONS/PUT 通道探测开关
     ):
         super().__init__()
         self.target_url = target_url
@@ -71,6 +76,12 @@ class AsyncScannerWorker(QThread):
         self.resume_order_sig = resume_order_sig
         self.verify_ssl = verify_ssl
         self.log_id_base = log_id_base
+        self.initial_finding_keys = initial_finding_keys
+        # 【M1/M3/M4/M7】v1.4.0 新参数透传
+        self.concurrency = concurrency
+        self.oob_config = oob_config
+        self.use_app_profiles = use_app_profiles
+        self.use_put_probe = use_put_probe
         self.scanner = AsyncScanner()
         
         # 确保信号连接正常工作
@@ -170,6 +181,11 @@ class AsyncScannerWorker(QThread):
                     resume_order_sig=self.resume_order_sig,
                     verify_ssl=self.verify_ssl,
                     log_id_base=self.log_id_base,
+                    initial_finding_keys=self.initial_finding_keys,
+                    concurrency=self.concurrency,
+                    oob_config=self.oob_config,
+                    use_app_profiles=self.use_app_profiles,
+                    use_put_probe=self.use_put_probe,
                 ))
                 
                 print(f"[AsyncScannerWorker] scanner.scan()完成")

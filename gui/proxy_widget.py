@@ -94,7 +94,9 @@ class ProxyWidget(QWidget):
         control_layout.addWidget(self.start_btn)
 
         self.intercept_cb = QCheckBox("拦截请求")
-        self.intercept_cb.setChecked(True)
+        # 【UX 修复】默认不拦截：默认 True 会导致用户一开代理所有流量挂起
+        # （Burp/ZAP 惯例均为默认不拦截）；需要时手动勾选。
+        self.intercept_cb.setChecked(False)
         self.intercept_cb.setStyleSheet(f"color: {COLORS['text_primary']};")
         self.intercept_cb.stateChanged.connect(self._on_intercept_changed)
         control_layout.addWidget(self.intercept_cb)
@@ -279,8 +281,20 @@ class ProxyWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _on_intercept_changed(self, state):
+        # 【修复 P1-2】PySide6 6.10 的 stateChanged 信号传的是 int（2），与
+        # Qt.Checked 枚举比较恒为 False，导致勾选后拦截开关一直是关。
+        # 改为直接读复选框当前状态，信号参数仅作触发用途。
+        checked = self.intercept_cb.isChecked()
         if self.proxy_thread:
-            self.proxy_thread.set_intercept(state == Qt.Checked)
+            # 【修复 P1 反馈】热切换链路（暂存+转发+即时应用）本身已通；
+            # 此前"不生效"多为旧构建。补可见性：切换即时反映到状态栏，
+            # 用户无需抓包验证即可确认拦截态已切换。
+            self.proxy_thread.set_intercept(checked)
+            self.status_label.setText(
+                f"拦截已{'开启（新请求将等待放行）' if checked else '关闭（流量直通并记录）'}")
+        else:
+            self.status_label.setText(
+                f"拦截{'已勾选' if checked else '已取消'}（代理未启动，启动后生效）")
 
     def _on_status_changed(self, status):
         self.status_label.setText(status)
@@ -318,7 +332,8 @@ class ProxyWidget(QWidget):
         cfg = self.config_manager.get_proxy_config()
         self.host_input.setText(cfg.get('host', '127.0.0.1'))
         self.port_input.setText(str(cfg.get('port', 8080)))
-        self.intercept_cb.setChecked(cfg.get('intercept', True))
+        # 【修复 P1-2】配置缺省与复选框默认（False）一致，避免"显示未拦截实际拦截"
+        self.intercept_cb.setChecked(bool(cfg.get('intercept', False)))
         self.history_tab.load_filter_config()
         # 【新增】回填上游代理输入框与勾选状态
         self._load_upstream_config()

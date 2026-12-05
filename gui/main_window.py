@@ -1697,7 +1697,26 @@ class MainWindow(QMainWindow):
             QComboBox::drop-down {{ border: 0; width: 22px; }}
         """)
         strategy_row.addWidget(self.strategy_mode_combo)
-        self.custom_payload_btn = QPushButton("自定义 Payload")
+        # 【M1】并发档位下拉：三档与 AsyncScanner.CONCURRENCY_TIERS 对齐，
+        # 默认 conservative(5)；复用现有 COLORS 配色（不改动主题）。
+        self.concurrency_combo = QComboBox()
+        self.concurrency_combo.addItem("并发: 保守(5)", 5)
+        self.concurrency_combo.addItem("并发: 标准(10)", 10)
+        self.concurrency_combo.addItem("并发: 激进(20)", 20)
+        self.concurrency_combo.setToolTip(
+            "并发池档位（M1）：保守=5 并发+节奏间隔，标准=10，激进=20 无间隔。\n"
+            "并发仅提速扫描，不改变 payload 顺序、早停、断点续扫与熔断语义。")
+        self.concurrency_combo.setFixedSize(120, 32)
+        self.concurrency_combo.setStyleSheet(f"""
+            QComboBox {{ background: {COLORS['bg_tertiary']}; border: 1px solid {COLORS['accent']};
+                        border-radius: 5px; padding: 3px 8px; color: {COLORS['text_primary']}; }}
+            QComboBox::drop-down {{ border: 0; width: 22px; }}
+        """)
+        strategy_row.addWidget(self.concurrency_combo)
+        # 【修复 P2-5b】默认窗口宽度下 112px 放不下"自定义 Payload"，尾字被截
+        # （实测截成"自定义 Payloa"）；文案缩短并用 tooltip 保留全称。
+        self.custom_payload_btn = QPushButton("自定义载荷")
+        self.custom_payload_btn.setToolTip("自定义 Payload（上传测试条目）")
         self.custom_payload_btn.setFixedSize(112, 32)
         self.custom_payload_btn.setStyleSheet(f"""
             QPushButton {{ background: {COLORS['bg_tertiary']}; border: 1px solid {COLORS['border']};
@@ -1886,6 +1905,12 @@ class MainWindow(QMainWindow):
         
         self.results_table = ResultsTable()
         self.results_table.itemClicked.connect(self._on_result_selected)
+        # 【修复 P2 详情不一致】详情刷新此前只挂在 itemClicked（鼠标点击）：
+        # 用键盘方向键/上下键浏览结果行时右侧详情面板不刷新，内容停留在
+        # 上一行——"选中行与详情对不上"。补 currentCellChanged 使键盘导航
+        # 同步刷新；行内 guard 防止 selectRow 触发的同行信号造成重复重建。
+        self._last_detail_row = -1
+        self.results_table.currentCellChanged.connect(self._on_result_row_changed)
         self.results_table.send_to_repeater.connect(self._load_to_repeater)
         self.results_table.send_to_intruder.connect(self._load_to_intruder)
         results_layout.addWidget(self.results_table)
@@ -1906,11 +1931,20 @@ class MainWindow(QMainWindow):
         clear_vulns_btn.setFixedSize(104, 32)
         clear_vulns_btn.clicked.connect(self._clear_findings)
         vulns_header.addWidget(clear_vulns_btn)
+
+        # 【M5】漏洞表导出报告按钮（html/json/txt，认证材料默认脱敏）
+        self.export_report_btn = QPushButton("导出报告")
+        self.export_report_btn.setFixedSize(104, 32)
+        self.export_report_btn.setToolTip("导出本次扫描报告（含漏洞证据链/流量摘要/参数快照，Cookie 等认证材料自动脱敏）")
+        self.export_report_btn.clicked.connect(self._export_report)
+        vulns_header.addWidget(self.export_report_btn)
         
         vulns_layout.addLayout(vulns_header)
         
         self.findings_table = FindingsTable()
         self.findings_table.itemClicked.connect(self._on_finding_selected)
+        # 【修复 P2 详情不一致】漏洞表同样支持键盘导航刷新详情
+        self.findings_table.currentCellChanged.connect(self._on_finding_row_changed)
         vulns_layout.addWidget(self.findings_table)
         
         # 详情区域 - 使用带语法高亮的查看器
@@ -2021,10 +2055,10 @@ class MainWindow(QMainWindow):
         
         control_layout.addStretch()
         
-        generate_btn = QPushButton("生成")
-        generate_btn.setObjectName("success")
-        generate_btn.clicked.connect(self._generate_payload)
-        control_layout.addWidget(generate_btn)
+        self.generate_btn = QPushButton("生成")
+        self.generate_btn.setObjectName("success")
+        self.generate_btn.clicked.connect(self._generate_payload)
+        control_layout.addWidget(self.generate_btn)
         
         batch_btn = QPushButton("批量生成")
         batch_btn.clicked.connect(self._batch_generate_payloads)
@@ -2616,6 +2650,34 @@ class MainWindow(QMainWindow):
             return
         self._scan_finished_handled = False
         url = self.url_input.text().strip()
+        # 【修复 P3-2】目标地址不带协议头（如 127.0.0.1:5000/level1）此前照常开扫，
+        # 结果行全是 status_code=0，只有日志一行报错。像代理输入框一样自动补 http://
+        # 并回填输入框，保证日志/报告/详情口径一致。
+        if url and not re.match(r"^https?://", url, re.I):
+            url = "http://" + url
+            self.url_input.setText(url)
+            self._log("目标地址未带协议头，已自动补全 http://")
+        # 【M5】新扫描开始：清空导出发现列表，记录参数快照（含脱敏 Cookie）
+        # （修复：url 赋值必须在前——此前快照引用了尚未赋值的 url，点击开始扫描即崩溃）
+        # 【修复 P1 续扫导出】续扫（resume）不得清空 _export_findings：停止→续扫→
+        # 导出的报告此前只含续扫段发现（界面 17 条 vs 报告 7 条的根因）。
+        # 漏洞发现列表随 findings_table 一样跨轮累计。
+        _resume_now = bool(was_resume and getattr(self, '_scan_resume_index', 0) > 0)
+        if not _resume_now:
+            self._export_findings = []
+            self._scan_tested_cumulative = 0
+            self._scan_skipped_cumulative = 0
+            self._acc_finding_keys = []  # 【P2-1】全新扫描重置跨段去重键
+        self._export_scan_params = {
+            "target_url": url,
+            "file_param": self.param_input.currentText().strip() or "file",
+            "upload_dir": self.upload_dir_input.text().strip() or None,
+            "max_payloads": self.payload_limit_spin.value(),
+            "timeout": self.timeout_spin.value(),
+            "concurrency": self.concurrency_combo.currentData() if getattr(self, "concurrency_combo", None) else 5,
+            "scan_mode": self._get_scan_mode() or "security",
+            "cookies": (self.cookie_input.text().strip() or None) if hasattr(self, "cookie_input") else None,
+        }
         
         if not url:
             self._log("错误: 请输入目标URL")
@@ -2737,7 +2799,9 @@ class MainWindow(QMainWindow):
             request_template=getattr(self, '_pending_request_template', None),
             custom_payloads=self._custom_payloads,
             strategy_mode=strategy_mode,
+            concurrency=self.concurrency_combo.currentData() if getattr(self, "concurrency_combo", None) else 5,
             resume_from=self._scan_resume_index if resuming else 0,
+            initial_finding_keys=(getattr(self, '_acc_finding_keys', None) or None) if resuming else None,
             resume_order_sig=getattr(self, '_scan_resume_order_sig', '') if resuming else '',
             verify_ssl=not self.verify_ssl_cb.isChecked(),
             # 【修复 P1】续扫续号：新 engine 的流量 id 从上轮最大 id 续起，
@@ -2836,7 +2900,67 @@ class MainWindow(QMainWindow):
     
     def _on_finding(self, finding):
         """处理漏洞发现"""
+        # 【M5】维护导出用发现列表（含 OOB 独立证据等全部发现）
+        if not hasattr(self, '_export_findings'):
+            self._export_findings = []
+        self._export_findings.append(finding)
         self.findings_table.add_finding(finding)
+
+    def _export_report(self):
+        """【M5】导出扫描报告（html/json/txt，认证材料默认脱敏）。"""
+        try:
+            from pathlib import Path as _Path
+            from core.report_exporter import build_report_payload, export_report
+            import config as _cfg
+            from datetime import datetime as _dt
+
+            findings = getattr(self, '_export_findings', []) or []
+            results = list(getattr(self.results_table, 'results', []) or [])
+            if not findings and not results:
+                QMessageBox.information(self, "导出报告", "当前没有可导出的扫描结果。")
+                return
+            fmt_map = {".html": "html", ".json": "json", ".txt": "txt"}
+            default_name = f"uploadranger_report_{_dt.now().strftime('%Y%m%d_%H%M%S')}.html"
+            # 【修复 P3 导出弹窗】顺序改为先问脱敏、再选保存位置；按钮中文化；
+            # 默认"否=原样输出"（与 P2-3 默认原样一致）；记住上次选择。
+            _mask = bool(getattr(self, "_last_mask_choice", False))
+            _box = QMessageBox(self)
+            _box.setWindowTitle("认证材料脱敏")
+            _box.setText(
+                "报告中是否对 Cookie / Authorization / Token 等认证材料脱敏？\n\n"
+                "是 = 脱敏（认证材料打码，适合分享存档）\n"
+                "否 = 原样导出（保留完整请求原文，自用取证）")
+            _yes = _box.addButton("是（脱敏）", QMessageBox.YesRole)
+            _no = _box.addButton("否（原样）", QMessageBox.NoRole)
+            _box.setDefaultButton(_no if not _mask else _yes)
+            _box.exec()
+            _mask = _box.clickedButton() is _yes
+            self._last_mask_choice = _mask
+
+            path, _selected = QFileDialog.getSaveFileName(
+                self, "导出扫描报告", default_name,
+                "HTML (*.html);;JSON (*.json);;TXT (*.txt)")
+            if not path:
+                return
+            fmt = fmt_map.get(_Path(path).suffix.lower(), "html")
+            payload = build_report_payload(
+                target=self.url_input.text().strip() or "",
+                findings=[f.to_dict() if hasattr(f, 'to_dict') else dict(f) for f in findings],
+                results=results,
+                traffic_history=[
+                    {"status_code": getattr(l, 'status_code', 0)}
+                    for l in getattr(self.traffic_viewer, 'logs', [])
+                ],
+                scan_params=getattr(self, '_export_scan_params', {}) or {},
+                version=_cfg.VERSION,
+                mask=_mask,
+            )
+            out = export_report(payload, fmt, path)
+            self._log(f"[M5] 报告已导出: {out}（认证材料{'已脱敏' if _mask else '原样保留'}）")
+            QMessageBox.information(self, "导出报告", f"报告已导出:\n{out}")
+        except Exception as exc:
+            self._log(f"[M5] 报告导出失败: {exc}")
+            QMessageBox.warning(self, "导出报告", f"导出失败: {exc}")
     
     def _on_traffic(self, log):
         """处理流量日志"""
@@ -2910,14 +3034,25 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self._log(f"清理worker时出错: {e}")
         
+        # 【修复 P2-1】跨段漏洞去重键累计：本段 scanner 导出的 stats['finding_keys']
+        # 存起来，续扫时传给新 scanner（initial_finding_keys），同一目标同一最终后缀
+        # 不再在续扫段重复生成 finding（此前漏洞数虚高 24 vs 23 即此因）。
+        try:
+            _fk = list((getattr(result, 'stats', {}) or {}).get('finding_keys') or [])
+            if _fk:
+                _acc = set(tuple(k) for k in (getattr(self, '_acc_finding_keys', None) or []))
+                _acc.update(tuple(k) for k in _fk)
+                self._acc_finding_keys = [list(k) for k in _acc]
+        except Exception:
+            pass
+
         # 处理结果统计
         try:
             result_count = len(self.results_table.results)
 
-            if result and hasattr(result, 'findings'):
-                vuln_count = len(result.findings)
-            else:
-                vuln_count = 0
+            # 【修复 P2 计数口径】完成态漏洞数同样用累计口径（与漏洞表/导出一致）；
+            # result.findings 只是本轮段内新增。
+            vuln_count = len(getattr(self, '_export_findings', []) or [])
 
             # 【BUG-6修复】区分两种"成功"：
             #   analyzed_success: 分析器判定成功（含分支2，可能无HTTP验证）
@@ -2930,17 +3065,27 @@ class MainWindow(QMainWindow):
                 (result and getattr(result, 'stats', {}).get('stopped'))
             )
             if was_stopped:
-                tested = getattr(result, 'stats', {}).get('payloads_tested', result_count) if result else result_count
+                # 【修复 P2 计数口径】stats.payloads_tested 是"本轮段"数（每次
+                # scan() 新建 ScanResult 归零），而 planned 是全队列总数——续扫后
+                # 出现"已测 9/682、漏洞 7（本轮）"对不上"结果 27、已验证 17（累计）"
+                # 的口径分裂。统一为累计口径：GUI 侧维护跨轮累计 tested/skipped。
+                tested_seg = getattr(result, 'stats', {}).get('payloads_tested', result_count) if result else result_count
                 planned = getattr(result, 'stats', {}).get('payloads_planned', self._scan_progress_total) if result else self._scan_progress_total
-                skipped = getattr(result, 'stats', {}).get('payloads_skipped', 0) if result else 0
+                skipped_seg = getattr(result, 'stats', {}).get('payloads_skipped', 0) if result else 0
+                tested = int(getattr(self, '_scan_tested_cumulative', 0)) + int(tested_seg)
+                skipped = int(getattr(self, '_scan_skipped_cumulative', 0)) + int(skipped_seg)
+                self._scan_tested_cumulative = tested
+                self._scan_skipped_cumulative = skipped
+                vuln_total = len(getattr(self, '_export_findings', []) or [])
                 self._scan_resume_index = getattr(result, 'stats', {}).get('next_payload_index', 0) if result else 0
                 # 【修复 P1】续扫需带上轮 payload 顺序签名，顺序变化时扫描器回退从头扫
                 self._scan_resume_order_sig = getattr(result, 'stats', {}).get('payloads_order_sig', '') if result else ''
-                message = f"扫描已停止 — 已测试 {tested}/{planned or '?'} 项，跳过 {skipped} 项，已验证 {verified_success} 项"
+                message = (f"扫描已停止 — 累计已测 {tested}/{planned or '?'} 项"
+                           f"（本轮新增 {tested_seg}），累计跳过 {skipped} 项，已验证 {verified_success} 项")
                 self.status_bar.showMessage(message)
                 self.progress_label.setText(message)
                 self.stats_label.setText(
-                    f"已停止: {tested}/{planned or '?'} | 结果: {result_count} | 已验证: {verified_success} | 漏洞: {vuln_count}"
+                    f"已停止: {tested}/{planned or '?'} | 结果: {result_count} | 已验证: {verified_success} | 漏洞: {vuln_total}"
                 )
                 self._log(message)
                 self._scan_stop_requested = False
@@ -2959,6 +3104,18 @@ class MainWindow(QMainWindow):
                     f"发现 {vuln_count} 个漏洞"
                 )
 
+            # 【修复 P3-1】收尾如实显示跳过数（自适应模式计划 1200、实测 81、跳过
+            # 1119 时，界面此前停在"跳过: 0"且进度 7-10%），并把进度条推到 100%。
+            _skipped_total = int(getattr(self, '_scan_skipped_cumulative', 0) or 0)
+            _planned_total = int(getattr(self, '_scan_progress_total', 0) or 0)
+            self.progress_bar.setValue(100)
+            self.scan_state_label.setText(
+                f"计划: {_planned_total or '?'} | 已测: {result_count} | 跳过: {_skipped_total} | "
+                f"已验证: {verified_success} | 漏洞: {vuln_count}"
+            )
+            if _skipped_total:
+                self._log(f"扫描收尾：计划 {_planned_total} 个，实测 {result_count} 个，智能跳过 {_skipped_total} 个")
+
             self.stats_label.setText(
                 f"结果: {result_count} | 响应成功: {analyzed_success} | 已验证: {verified_success} | 漏洞: {vuln_count}"
             )
@@ -2975,6 +3132,16 @@ class MainWindow(QMainWindow):
         
         self._log("=== 扫描完成处理结束 ===")
     
+    def _on_result_row_changed(self, row: int, _col: int, _prev_row: int, _prev_col: int):
+        """【修复 P2 详情不一致】键盘导航（方向键）同步刷新右侧详情面板。
+        与鼠标点击（itemClicked）等价；同行重复信号（selectRow 引发）直接忽略。"""
+        if row < 0 or row == getattr(self, "_last_detail_row", -1):
+            return
+        self._last_detail_row = row
+        item = self.results_table.item(row, 0)
+        if item is not None:
+            self._on_result_selected(item)
+
     def _on_result_selected(self, item):
         """结果选择事件 - 【修复】添加整行高亮和滚动定位"""
         row = item.row()
@@ -3010,6 +3177,15 @@ class MainWindow(QMainWindow):
 """
             self.details_text.setPlainText(details)
     
+    def _on_finding_row_changed(self, row: int, _col: int, _prev_row: int, _prev_col: int):
+        """【修复 P2 详情不一致】漏洞表键盘导航同步刷新详情（同行信号忽略）。"""
+        if row < 0 or row == getattr(self, "_last_finding_detail_row", -1):
+            return
+        self._last_finding_detail_row = row
+        item = self.findings_table.item(row, 0)
+        if item is not None:
+            self._on_finding_selected(item)
+
     def _on_finding_selected(self, item):
         """漏洞选择事件 - 【修复】添加整行高亮和滚动定位"""
         row = item.row()
@@ -3519,19 +3695,9 @@ def run_gui():
 
     logging.Handler.handle = _patched_handle
 
-    # 【修复】设置事件循环策略，避免QThread崩溃
-    # Linux/WSL 使用 DefaultEventLoopPolicy
-    # Windows 使用 SelectorEventLoopPolicy 避免 IocpProactor 与 QThread 冲突
-    import asyncio
-    try:
-        if sys.platform.startswith('linux'):
-            asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
-        elif sys.platform == 'win32':
-            # Windows 上使用 Selector 事件循环，避免 IocpProactor 问题
-            asyncio.set_event_loop_policy(asyncio.SelectorEventLoopPolicy())
-    except Exception:
-        pass
-    
+    # 【C2 清理】移除无用的 SelectorEventLoopPolicy 设置：异步扫描走
+    # worker 线程内独立的 run_until_complete（新事件循环），不依赖全局
+    # loop policy；QThread 与 asyncio 的冲突已由 worker 架构消除。
     app = QApplication(sys.argv)
     
     # 【关键修复】防止关闭子标签时整个应用退出

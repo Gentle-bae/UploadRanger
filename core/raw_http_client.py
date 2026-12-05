@@ -369,6 +369,32 @@ class RawHTTPClient:
         self._last_port: Optional[int] = None
         self._last_ssl: bool = False
     
+    def clone(self) -> "RawHTTPClient":
+        """克隆配置与会话状态，但不共享底层 socket。
+
+        【修复 P0 并发竞态】RawHTTPClient 是有状态客户端（self._sock 单连接 +
+        每请求 self.close()），并发下协程 B 在 _create_socket 里 MSG_PEEK 探测
+        到 A 的响应残留后关闭共享 socket，A 随后 send/recv 触发 WinError 10038
+        （"句柄/操作已关闭"），表现为高并发下 30~60% 请求失败与漏报。
+        修复方式：并发调用方（async_scanner 的 executor 线程池）每请求先 clone
+        出独立实例（独立 socket 生命周期），cookies 与 custom_headers 与母体
+        共享同一 dict 引用（会话语义不变；单键赋值在 GIL 下安全）。
+        本客户端所有请求都发送 Connection: close，克隆不产生额外连接开销。
+        """
+        c = RawHTTPClient(
+            timeout=self.timeout,
+            proxy=self.proxy,
+            verify_ssl=self.verify_ssl,
+            delay=self.delay,
+            user_agent=self.user_agent,
+            body_read_timeout=self.body_read_timeout,
+            max_body_size=self.max_body_size,
+        )
+        # 会话状态共享引用：响应 Set-Cookie 经 _update_cookies 回写会话池
+        c.cookies = self.cookies
+        c.custom_headers = self.custom_headers
+        return c
+
     def _get_cookie_header(self) -> str:
         """构建Cookie头"""
         if not self.cookies:
@@ -685,6 +711,23 @@ class RawHTTPClient:
                         truncated = True
 
             elapsed = time.time() - start_time
+
+            # 【修复 P2-4】服务端不应答/收完请求直接断开时，header 循环会提前
+            # break，truncated 此前只在"收到完整 header"的分支里赋值，后面
+            # _parse_response(..., truncated=truncated) 抛 UnboundLocalError 被
+            # 外层 except 吞掉，表现为 status_code=0 且 error 含 'truncated'、
+            # 已收到的原始响应丢失。这里提前初始化并显式处理不完整响应。
+            if b"\r\n\r\n" not in response_data:
+                resp = RawHTTPResponse(
+                    status_code=0,
+                    error=(f"服务端未返回完整响应头（收到 {len(response_data)} 字节后"
+                           f"连接关闭或超时，请求可能未到达或服务端无应答）"),
+                    raw_request=request,
+                    elapsed_time=elapsed,
+                )
+                resp.raw_response_bytes = response_data  # 保留已收到的原始字节供排查
+                self.close()
+                return resp
 
             # 解析响应
             resp = self._parse_response(response_data, elapsed, truncated=truncated)

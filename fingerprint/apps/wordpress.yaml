@@ -1,0 +1,48 @@
+# UploadRanger L5 应用画像 — WordPress
+# 依据: 上一轮源码审计 (src/ 内 wp-admin/includes/file.php / wp-includes/functions.php /
+# rest-attachments-controller.php)。被动信号 + 上传画像 + 豁免清单。
+id: wordpress
+tier: app
+threshold: 0.3
+match:
+  headers:
+    # 真实 WP 在响应头输出 Link: <...>; rel="https://api.w.org/"（注意尾斜杠）
+    # （修复：pattern 匹配 header 值，不带 "link:" 名字前缀；尾斜杠可选）
+    - {pattern: 'rel="https://api\.w\.org/?"', weight: 0.35}
+    - {pattern: 'x-wp-nonce', weight: 0.2}
+  cookies:
+    - {pattern: 'wordpress_logged_in_', weight: 0.3}
+    - {pattern: 'wordpress_test_cookie', weight: 0.2}
+  html:
+    - {pattern: 'wp-content/', weight: 0.3}
+    - {pattern: 'wp-includes/', weight: 0.25}
+    - {pattern: 'wp-json', weight: 0.2}
+upload_profile:
+  endpoints:
+    - {method: POST, path: /wp-json/wp/v2/media, file_field: file}
+    - {method: POST, path: /wp-admin/async-upload.php, file_field: file}
+  file_field: file
+  csrf:
+    mode: header
+    name: X-WP-Nonce
+    # 真实 WP 管理页：wp.apiFetch.createNonceMiddleware( "xxxxxxxx" )（首选）；
+    # 部分配置也见 wpApiSettings JSON 的 "nonce":"..."。双形态交替匹配。
+    extract_pattern: 'createNonceMiddleware\(\s*"([0-9a-fA-F]{8,12})"\s*\)|"nonce"\s*:\s*"([0-9a-fA-F]{8,12})"'
+    action: wp_rest
+  success:
+    kind: json_field
+    json_fields: [source_url]
+    status: [200, 201]
+  verify:
+    url_from: response_field
+    field: source_url
+  exempt:
+    - when: mime_rejected
+      action: downgrade
+      reason: wp_check_filetype_and_ext 双重校验拒绝为预期安全设计（扩展名与 MIME/finfo 不一致）
+    - when: image_reencoded
+      action: downgrade
+      reason: WP 创建图片子尺寸时经 GD/Imagick 再编码，PHP 载荷被清除，上传成功不等于载荷持久化
+payload_profile:
+  prefer: [php_variant, mime_fake, polyglot_struct]
+  forbid: [htaccess, user_ini, iis_semicolon, ntfs_ads]

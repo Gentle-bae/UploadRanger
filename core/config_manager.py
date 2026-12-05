@@ -75,7 +75,9 @@ class ConfigManager:
             "proxy": {
                 "host": "127.0.0.1",
                 "port": 8080,
-                "intercept": True
+                # 【修复 P1-2】默认不拦截：与复选框默认（未勾选）一致，
+                # 避免"显示未拦截实际全部扣住等放行"（首个请求超时）。
+                "intercept": False
             },
             "history_filter": {
                 "enabled": True,
@@ -109,7 +111,7 @@ class ConfigManager:
         return self._config.get("proxy", {
             "host": "127.0.0.1",
             "port": 8080,
-            "intercept": True
+            "intercept": False  # 【修复 P1-2】默认不拦截（与复选框默认一致）
         })
     
     def set_proxy_config(self, host: str, port: int, intercept: bool):

@@ -157,8 +157,10 @@ def build_exe():
     cmd.extend([
         f'--add-data=assets{sep}assets',
         f'--add-data=img{sep}img',
+        # 【修复 P1 打包】应用画像指纹库：缺失时 exe 内 M7 画像完全不生效
+        f'--add-data=fingerprint{sep}fingerprint',
     ])
-    
+
     # 隐藏导入
     cmd.extend([
         '--hidden-import', 'requests',
@@ -268,6 +270,8 @@ def build_directory():
     cmd.extend([
         f'--add-data=assets{sep}assets',
         f'--add-data=img{sep}img',
+        # 【修复 P1 打包】目录版同样收集画像指纹库
+        f'--add-data=fingerprint{sep}fingerprint',
         f'--add-data=README.md{sep}.',
         f'--add-data=requirements.txt{sep}.',
     ])
@@ -310,8 +314,8 @@ def build_directory():
         print("\n复制资源文件...")
         dist_dir = os.path.join('dist', 'UploadRanger')
         
-        # 复制目录
-        for dir_name in ['payloads', 'core', 'gui', 'assets', 'img']:
+        # 复制目录（【修复 P1 打包】fingerprint/ 是 M7 画像运行时依赖，必须随目录版分发）
+        for dir_name in ['payloads', 'core', 'gui', 'assets', 'img', 'fingerprint']:
             if os.path.exists(dir_name):
                 dst = os.path.join(dist_dir, dir_name)
                 if os.path.exists(dst):

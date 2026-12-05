@@ -1,5 +1,40 @@
 # UploadRanger 更新日志
 
+## v1.4.0（2026-12-05）- 并发引擎、应用画像与验收加固版
+
+本版本在 v1.3.0 的可信扫描基线上补齐并发扫描引擎与扩展探测能力，并通过 16 项 Windows 实测验收。
+
+### 功能新增
+
+- **并发扫描引擎**：asyncio.Semaphore 并发池加 conservative / standard / aggressive 三档，GUI 扫描选项与 MCP `uploadranger_scan(concurrency=...)` 均可选；并发下保持自适应早停、断点续扫索引与顺序签名、失败熔断、流量 id 续号。并发 20 × 1200 payload 全量实测 0 失败，level1 总耗时 225s 降到 7.4s。
+- **参数级注入**：仅当表单确认存在该字段时触发（`../`、`%00`、尾部点空格与数组化写法），不盲发。
+- **PUT/OPTIONS/WebDAV**：OPTIONS Allow 头解析、raw-body PUT 模板、207 多状态响应解析；不支持的目标不再重复发送全量 POST。
+- **OOB 带外验证**：interactsh 按当前线上协议实现（RSA-2048 客户端密钥、20 位 correlation id、UUID secret；回调域名 `<correlation><13位z-base32>.<server>`；AES-CTR 数据 + RSA-OAEP 封装 aes_key），另有通用 http_catcher；命中作为独立证据类型，不改三级证据链语义。
+- **报告导出**：GUI「导出报告」与 MCP `uploadranger_report`（html/json/txt），含逐 payload 证据与验证链；认证材料默认原样，可选脱敏。
+- **二次渲染稳定区**：上传前后字节对比提取稳定区构造 polyglot；实测证实 GD 重编码会丢弃注释块/tEXt，相关文档已修正。
+- **应用画像**：WordPress / Strapi / Nextcloud 三个 L5 画像（`fingerprint/apps/*.yaml`），影响上传端点、file 字段、成功判定字段、验证 URL 构造与豁免清单。
+
+### 验收修复（Windows 实测，16 项）
+- **P0-1 关闭必崩**：去掉 `gui/response_viewer.py` 与 `gui/intruder_widget.py` 对单个控件
+  套 `QProxyStyle` 的两处 `setStyle(_NoFocusStyle(...))`（Qt6 析构顺序问题，关闭时原生
+  崩溃 0xC0000409 / SIGSEGV）；去焦点框改用既有 QSS `item:focus { outline: 0px; }`。
+- **P0-2 interactsh**：按当前线上协议重写（RSA-2048 客户端密钥 + 20 位 correlation id +
+  UUID secret；POST /register 无 auth key；回调域名 `<correlation><13位z-base32>.<server>`；
+  GET /poll?id=&secret= 返回 AES-CTR(iv16) 数据 + RSA-OAEP-SHA256 封装的 aes_key）。
+- **P1-1** ScanResult 新增 `results` 字段（逐 payload 明细，GUI 导出与 MCP 报告共用）。
+- **P1-2** 代理拦截开关改读 `isChecked()`（PySide6 6.10 的 stateChanged 传 int 2）。
+- **P1-3** WebDAV 探测：OPTIONS Allow 无 DAV 能力即跳过全量 POST（不再 101 个 405）。
+- **P2-1** 续扫跨段发现去重：finding keys 经 ScanResult.stats 跨段传递，续扫不再虚高。
+- **P2-2** 脱敏导出覆盖嵌套 finding 的 request_data/response_data。
+- **P2-3** 导出默认原样（mask=False / include_traffic="raw"），脱敏为可选项。
+- **P2-4** Raw 客户端服务端不应答直接断开时返回可读错误与已收字节（truncated 初始化）。
+- **P2-5** MCP 并发接受档位名 conservative/standard/aggressive；GUI"自定义 Payload"按钮
+  文案缩短避免默认宽度截断。
+- **P2-8** 渲染/PUT 探针受所选后缀约束（只选 txt 不再出现 png/gif 探针行）。
+- **P1-4** test_all.py 去掉 `os._exit(0)`，恢复正常退出路径。
+- **P3** 目标地址自动补协议头；自适应收尾如实显示跳过数；导出弹窗先问脱敏再选位置、
+  按钮中文化；Strapi 画像多信号；移除无用 SelectorEventLoopPolicy。
+
 ## v1.3.0（2026-11-07）- 代理链与可信证据版
 
 > 基于 2026-11-05 全量代码审计的 60+ 项发现整体整改。

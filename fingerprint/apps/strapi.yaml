@@ -1,0 +1,49 @@
+# UploadRanger L5 应用画像 — Strapi
+# 依据: 上一轮源码审计 (packages/core/upload/server/src/routes/content-api.ts /
+# controllers/content-api.ts / utils/mime-validation.ts)。Koa 无强响应头，
+# 以 HTML/错误 JSON 特征为主。
+id: strapi
+tier: app
+# 【A12】信号扩充后归一化分母增大（1.4→2.25），阈值等比下调 0.3→0.2
+# 以保持“单一强信号（ValidationError）即可命中”的原判定宽松度
+threshold: 0.2
+match:
+  headers:
+    - {pattern: 'x-strapi', weight: 0.4}
+    # 【A12 多信号】部分部署在响应头输出 x-powered-by: <strapi 版本>
+    - {pattern: 'x-powered-by.*strapi', weight: 0.25}
+  cookies: []
+  html:
+    # Strapi 错误 JSON 形状 {"data":null,"error":{"status":400,"name":"ValidationError",...}}
+    # 是最稳定的被动信号（无 session cookie、Koa 无 X-Powered-By）
+    - {pattern: 'ValidationError', weight: 0.55}
+    # 错误 JSON 的另一种形状（ApplicationError），与 ValidationError 互补
+    - {pattern: '"name":"ApplicationError"', weight: 0.2}
+    # /admin 管理界面标题与前端全局对象（admin 登录页/首页被动探测）
+    - {pattern: 'Strapi Admin', weight: 0.2}
+    - {pattern: 'window\.strapi', weight: 0.2}
+    - {pattern: 'strapi', weight: 0.45}
+upload_profile:
+  endpoints:
+    - {method: POST, path: /api/upload, file_field: files}
+    - {method: POST, path: /admin/upload, file_field: files}
+  file_field: files
+  csrf:
+    mode: none
+  success:
+    kind: json_array_field
+    json_fields: [url, hash]
+    status: [200, 201]
+  verify:
+    url_from: response_field
+    field: url
+  exempt:
+    - when: mime_rejected
+      action: downgrade
+      reason: file-type 魔数前 4100 字节与 allowedTypes/deniedTypes 校验拒绝为预期安全设计
+    - when: image_reencoded
+      action: downgrade
+      reason: sharp 图片处理管线再编码，注入内容被清除
+payload_profile:
+  prefer: [php_variant, polyglot_struct, mime_fake]
+  forbid: [htaccess, user_ini, iis_semicolon, ntfs_ads, windows_trailing_dot]
