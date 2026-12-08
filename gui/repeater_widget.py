@@ -128,7 +128,25 @@ class RepeaterWorker(QThread):
                                      mounts=global_proxy_mounts()) as client:
             request_kwargs = {'headers': headers}
             if body:
-                request_kwargs['content'] = body.encode('utf-8') if isinstance(body, str) else body
+                # 【v1.4.1 二进制保真】二进制体优先还原原始字节：
+                # 未修改 → 原始 bytes 原样发送；已修改 → latin-1 编码（1:1 字节映射）
+                _is_bin = getattr(self, '_body_is_binary', False)
+                _b64 = getattr(self, '_body_b64', None)
+                if isinstance(body, str):
+                    if _is_bin and _b64:
+                        try:
+                            import base64 as _b64mod
+                            raw = _b64mod.b64decode(_b64)
+                            if getattr(self, '_body_loaded_text', None) == body:
+                                request_kwargs['content'] = raw  # 未修改：字节级原样
+                            else:
+                                request_kwargs['content'] = body.encode('latin-1')
+                        except (UnicodeEncodeError, Exception):
+                            request_kwargs['content'] = body.encode('utf-8')
+                    else:
+                        request_kwargs['content'] = body.encode('utf-8')
+                else:
+                    request_kwargs['content'] = body
 
             if method == 'GET':
                 response = await client.get(url, **request_kwargs)
@@ -300,6 +318,24 @@ class RepeaterTab(QWidget):
         url = request_data.get('url', '')
         headers = request_data.get('request_headers', '')
         body = request_data.get('request_body', '')
+        # 【v1.4.1 二进制保真】代理转来的请求带 request_body_b64（原始字节）。
+        # 与文本解码不一致（即二进制体）时按 latin-1 无损展示，并在发送时
+        # 优先还原原始字节，避免 multipart 文件段被 UTF-8 解码/编码改坏。
+        import base64 as _b64mod
+        self._body_b64 = request_data.get('request_body_b64')
+        self._body_is_binary = False
+        self._body_loaded_text = None
+        if self._body_b64:
+            try:
+                raw = _b64mod.b64decode(self._body_b64)
+                try:
+                    raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    self._body_is_binary = True
+                    self._body_loaded_text = raw.decode('latin-1')
+                    body = self._body_loaded_text
+            except Exception:
+                self._body_b64 = None
         self.url_input.setText(url)
         self.method_combo.setCurrentText(method)
         

@@ -179,6 +179,10 @@ def build_exe():
         '--hidden-import', 'blinker',
     ])
     cmd.extend(MCP_HIDDEN_IMPORTS)
+
+    # 【修复 v1.4.1 打包】mcp 链上 rfc3987_syntax 运行时加载 .lark 语法文件，
+    # 不收集数据文件时 --mcp-server 入口直接 FileNotFoundError 崩溃（实测复现）。
+    cmd.extend(['--collect-data', 'rfc3987_syntax'])
     
     # 排除冲突的Qt包
     cmd.extend([
@@ -296,6 +300,10 @@ def build_directory():
     # 目录版和单文件版必须拥有同一套 MCP 依赖；否则 EXE 的
     # ``--mcp-server`` 入口会在目录版中因缺少动态导入而失败。
     cmd.extend(MCP_HIDDEN_IMPORTS)
+
+    # 【修复 v1.4.1 打包】mcp 链上 rfc3987_syntax 运行时加载 .lark 语法文件，
+    # 不收集数据文件时 --mcp-server 入口直接 FileNotFoundError 崩溃（实测复现）。
+    cmd.extend(['--collect-data', 'rfc3987_syntax'])
     
     # 排除冲突的Qt包
     cmd.extend([

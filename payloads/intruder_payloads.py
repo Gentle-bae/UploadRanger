@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 # Constants and Configuration
 # =============================================================================
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 MAX_PAYLOADS_DEFAULT = 2000
 MAX_FILENAME_LENGTH = 255
 

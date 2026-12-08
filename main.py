@@ -3,7 +3,7 @@
 """
 UploadRanger - 文件上传漏洞测试工具
 作者: bae
-版本: v1.4.0
+版本: v1.4.1
 """
 
 import sys
@@ -14,7 +14,7 @@ import argparse
 if sys.platform.startswith("win"):
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Gentle-bae.UploadRanger.1.4.0")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Gentle-bae.UploadRanger.1.4.1")
     except Exception:
         pass
     # 【修复】Windows 下禁用 QtWebEngine GPU 合成：实测在部分机器（D3D/DXGI

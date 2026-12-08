@@ -873,7 +873,13 @@ def test_concurrency_consistency():
 
         # 内联靶场：threading 起独立端口
         from test_range_v14 import app as range_app
-        port = 5021
+        # 【审计 L3】端口改动态分配（5021 被占用时 Flask 静默死亡掩盖根因），
+        # 探测超时明确失败而不是带病继续
+        import socket as _socket
+        _s = _socket.socket()
+        _s.bind(("127.0.0.1", 0))
+        port = _s.getsockname()[1]
+        _s.close()
         server_thread = threading.Thread(
             target=lambda: range_app.run(host="127.0.0.1", port=port, debug=False,
                                          use_reloader=False),
@@ -882,12 +888,17 @@ def test_concurrency_consistency():
         base = f"http://127.0.0.1:{port}"
         deadline = _time.time() + 10
         import urllib.request as _ur
+        _ready = False
         while _time.time() < deadline:
             try:
                 _ur.urlopen(base + "/", timeout=1)
+                _ready = True
                 break
             except Exception:
                 _time.sleep(0.2)
+        if not _ready:
+            print_error("并发一致性靶场未就绪（端口分配/启动失败）")
+            return False
 
         async def _run(conc, limit=14):
             s = AsyncScanner()
@@ -1011,11 +1022,110 @@ def main():
         print(f"{Colors.BLUE}{'=' * 60}{Colors.RESET}\n")
         code = 1
 
+    # 【v1.4.1 修复 P1】退出阶段 0xC0000005：崩溃发生在所有测试打印通过之后，
+    # 即解释器 shutdown 阶段——Qt 顶层窗口/后台线程析构顺序不定。显式收尾：
+    # 1) 关闭并销毁所有顶层窗口（close 只隐藏，deleteLater 才销毁 C++ 对象）
+    # 2) WebEngine 专项：销毁全部 QWebEngineView 与默认 Profile——Windows 上
+    #    Chromium 子进程在解释器 finalize 阶段析构是 0xC0000005 的最大来源
+    # 3) 处理残余事件 + gc，循环直到顶层对象归零
+    # 4) 给残留 QThread 收尾窗口
+    # 5) 最后显式销毁 QApplication 本身——finalize 阶段不再有任何 Qt 对象
+    try:
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import QThread as _QThread
+        import gc as _gc
+        import time as _time
+        app = QApplication.instance()
+        if app is not None:
+            for w in list(app.topLevelWidgets()):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            # WebEngine 专项（QtWebEngine 不可用时跳过）
+            try:
+                from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+                from PySide6.QtWebEngineCore import QWebEngineProfile
+                for wdg in list(app.allWidgets()):
+                    try:
+                        if isinstance(wdg, QWebEngineView):
+                            try:
+                                wdg.setPage(None)
+                            except Exception:
+                                pass
+                            wdg.deleteLater()
+                    except RuntimeError:
+                        pass  # C++ 对象已删
+                try:
+                    prof = QWebEngineProfile.defaultProfile()
+                    if prof is not None:
+                        prof.deleteLater()
+                except RuntimeError:
+                    pass
+            except ImportError:
+                pass
+            app.processEvents()
+            _gc.collect()
+            app.processEvents()
+            # 销毁所有顶层 widget，循环等 deleteLater 落地（最多 3s）。
+            # 注意：processEvents() 不处理 QEvent.DeferredDelete，必须显式
+            # sendPostedEvents(None, QEvent.DeferredDelete) 才真正销毁 C++ 对象
+            # （实测：缺这一步顶层对象永不归零，解释器 shutdown 时逐个析构——
+            # Windows 0xC0000005 的直接燃料）
+            from PySide6.QtCore import QEvent as _QEvent
+            deadline = _time.time() + 3.0
+            while _time.time() < deadline:
+                for w in list(app.topLevelWidgets()):
+                    try:
+                        w.deleteLater()
+                    except RuntimeError:
+                        pass
+                try:
+                    app.processEvents()
+                except RuntimeError:
+                    pass
+                app.sendPostedEvents(None, _QEvent.DeferredDelete)
+                _gc.collect()
+                if not app.topLevelWidgets():
+                    break
+                _time.sleep(0.05)
+            # 给残留 QThread 短暂收尾窗口（【审计 L2】仓库的 QThread 均无
+            # parent，app.children() 永远扫不到——改遍历 gc.get_objects()）
+            deadline = _time.time() + 2.0
+            while _time.time() < deadline:
+                running = []
+                for th in _gc.get_objects():
+                    try:
+                        if isinstance(th, _QThread) and th.isRunning():
+                            running.append(th)
+                    except RuntimeError:
+                        pass
+                if not running:
+                    break
+                _time.sleep(0.05)
+                try:
+                    app.processEvents()
+                except RuntimeError:
+                    pass
+            _gc.collect()
+            # 显式销毁 QApplication 单例：把全部 Qt C++ 析构提前到收尾段按受控
+            # 顺序完成，解释器 finalize 阶段不再有任何 Qt 对象（0xC0000005 根因）。
+            # del app 只释放 Python 引用（PySide 内部仍持有单例），必须用
+            # shiboken6.delete 真正销毁 C++ 侧对象（实测 instance 归 False）
+            try:
+                import shiboken6 as _sk
+                _sk.delete(app)
+            except ImportError:
+                del app
+            _gc.collect()
+    except Exception:
+        pass  # 收尾失败不影响测试结果与退出码
+
     return code
 
 if __name__ == "__main__":
-    # 【修复 P1-4】此前用 os._exit 强杀绕关闭崩溃（P0-1 的 QProxyStyle 析构问题），
-    # 但退出阶段仍偶发 access violation（后台线程未收尾）。P0-1 修复后
-    # Qt 正常收尾不再崩溃，恢复标准退出路径（退出码 = main() 返回值）。
+    # 【修复 P1-4】标准退出路径：main() 内已做受控收尾（关窗/销毁 → WebEngine
+    # 清理 → gc → 等 QThread → 销毁 QApplication），解释器 finalize 阶段无 Qt
+    # 对象，直接 sys.exit（退出码 = main() 返回值）。全程不使用强杀退出。
     _code = main()
     sys.exit(_code)

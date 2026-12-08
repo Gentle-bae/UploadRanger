@@ -1,5 +1,147 @@
 # UploadRanger 更新日志
 
+## v1.4.1（2026-12-08）- 代理页重构（二进制保真 + 响应拦截）发布版
+
+本版本在 v1.4.0 的并发扫描基线上重构代理页（二进制保真 + 布局），新增响应拦截与编辑，
+并对启动性能、内存占用与退出路径做系统整备。
+
+### 代理页重构（对照 mockup 设计）
+
+**二进制保真（multipart/图片包不再被悄悄改坏）**
+- 拦截编辑器"未修改放行"直接沿用拦截时的原始字节（raw_body 通道，完全绕过文本
+  解析/重建），multipart 文件段等二进制内容字节级不变。
+- 仅修改请求行/头时：头按编辑器重建、body 沿用原始字节。
+- 修改 body 内 ASCII（如 multipart 内改 filename）：按 QTextDocument 归一化规则
+  （\r\n→\n、\r→\n、\xa0→空格，其余字节恒等）构造 display→raw 字节映射，
+  diff 补丁只重建改动部分——512KB 二进制包改名后服务端 sha256 与预期逐字节一致
+  （压测验证：等长/变长改名两用例）。
+- `to_dict()` 新增 `request_body_b64` 原始字节通道；Repeater 接收端优先用 b64 还原，
+  发送时未修改沿用原始字节、修改后 latin-1 编码——代理→Repeater 链路二进制不失真。
+- 二进制体在编辑器中按 latin-1 无损展示，黄色提示条注明"未修改放行将保留原始字节"。
+
+**布局（1280×800 详情区从 63px 提升到可读）**
+- 历史页改为主分割器：上=8 列历史表，下=请求|响应横向详情（可拖动，详情最小高度 180px）。
+- 详情查看器 Raw / Pretty(JSON) / Hex 三视图 + 「复制原始」按钮（Hex 为标准 hexdump）。
+- 顶部空间回收：上游代理默认折叠为紧凑单行（点击展开配置，摘要联动启用状态）；
+  底部三行常驻提示收进「帮助」按钮；控制行新增「拦截队列 N 条」徽标。
+- 子标签带数量徽标：拦截 (N) / 历史 (N)。
+
+### 新功能：响应拦截与编辑
+
+- 代理页新增「拦截响应」开关（与请求拦截同一条热切换链路），此前只能拦请求。
+- 响应到达时挂起（拦截列表同一行标"↓ 方法"），编辑器载入响应全文（状态行 + 头 +
+  body），body 沿用请求侧同一套编码探测/二进制折叠机制。
+- 放行时按行级映射重建（占位行不可编辑，头/状态行修改总是生效）；丢弃响应断开
+  连接；"放行全部"覆盖响应条目。mitmproxy hook 不会重入——放行/超时路径统一走
+  _finalize_response 完成历史关联。
+- 放行重建按编辑器头行列表保真（同名多行保留，Set-Cookie 多值不再被合并为逗号
+  单条）；丢弃时先解除挂起再杀流，连接立即关闭；丢弃条目在历史表显示为已结束
+  状态（此前永远"等待响应"）。
+
+### 性能
+
+- **代理页懒加载**：启动时只放轻量占位页，首次切到该页/首次访问 proxy_widget
+  时才构建；修复首次点击"代理"标签跳到 Repeater 页的问题（占位页删除后
+  currentIndex 漂移，插入真实页后显式切回）。mitmproxy 链（ProxyThread/addon）
+  import 下沉到「启动代理」动作时才执行，proxy_widget 构建全程 sys.modules 无
+  mitmproxy（实测验证）；可用性探测改 importlib.util.find_spec。
+- 启动基准：Linux 本机 import+窗口构建+show 中位数 539ms（scripts/bench_startup.py
+  --runs 多轮实测）；启动到就绪时间回到重构前水平。
+
+### 资源保护
+
+- 单条请求/响应体存储上限 2MB（MAX_BODY_STORE），超出截断存储并标记（详情提示）；
+  新增 MAX_TOTAL_BODY_BYTES=512MB 全局 body 存储上限，超限按"最老优先"淘汰整条，
+  行数上限（5000）+ 字节上限双重约束。
+- 修复字节计数双倍（queued 信号按序处理导致 add/update 各计一次）——改为条目级
+  增量计数，计数与实际存储严格一致（压测验证：1000 条 ×512KB → rows=1005、
+  计数 501.5MB = 实际 501.5MB、RSS 增量 512MB）。
+- 2MB 上限截断的请求体放行时改从 mitmproxy flow 取完整原始字节（不再发出截断
+  坏包）；详情显示层保持截断提示。
+
+### 编码与查看
+
+- 抽出 gui/encoding_utils.py 统一编码探测（charset 头 → chardet 64KB 采样 →
+  utf-8/gbk/gb2312/gb18030/big5/shift_jis 严格尝试），ResponseViewerWidget 与
+  代理页查看器共用。
+- 二进制体按行折叠为 `<binary N bytes>` 占位（ASCII 结构行原样保留），不再把
+  latin-1 乱码灌进可编辑框；multipart 内 filename 行可直接编辑，行级映射重建
+  保证其余字节不变（占位行被改动/行数变化时拒绝重建 body，仅应用头修改——不发
+  坏包）。中文文本行（UTF-8/GBK）按探测编码显示与回写，不再误折叠；含 null
+  字节的体直接按二进制处理。
+- 代理→Intruder（latin-1 无损展示进模板，发送 latin-1 优先还原字节）；
+  代理→扫描器（原始字节直进 parse_raw_request，multipart part 字节级检测不失真）。
+
+### 行为修复
+
+- 键盘上下选行详情同步（此前只绑 itemClicked，键盘换行详情不刷新）。
+- 未选中行时「发送到 Repeater/Intruder」禁用（拦截页+历史页）。
+- 204/HEAD 空响应体不再误报"等待响应"（新增 response_done 标志，addon 记录）。
+- 2xx 行绿色背景响应到达后整行同步更新（此前只在新增时设置）。
+- 右键菜单新增：复制原始请求/响应、请求/响应保存到文件（此前只能复制表格行文字）。
+- 拦截页显示 30s 自动放行倒计时（此前超时完全不可见）；放行/丢弃的条目消失竞态
+  兜底（超时自动放行后用户再点"放行"不再静默失效）。
+- 拦截编辑器"未修改"判定改用自维护脏标志（textChanged 置位）：QPlainTextEdit 会
+  把 \x00/\r 等控制字符归一化、setPlainText 会清 modified 位，文本比较与
+  isModified 均不可靠。
+- 扫描页"跳过数"如实显示：正常完成路径此前只读仅在停止/续扫路径更新的累计变量，
+  "计划 400 / 实测 30 / 跳过 370、界面 [0]"——现把本轮 result.stats.payloads_skipped
+  一并累计后显示。
+- 代理启动失败（如端口被占用）不再静默：后台任务异常上报状态栏。
+
+### 信息增强
+
+- addon 记录响应耗时（duration_ms），历史表新增 长度/耗时 列（8 列：ID/时间/方法/
+  URL/状态码/长度/耗时/拦截）。
+- 历史页常驻搜索行（URL/Host/方法/请求体关键字实时过滤），与既有规则过滤叠加。
+- URL 显示截断放宽到 120 字符，全文始终在 tooltip 与 UserRole（复制/发送不受影响）。
+
+### 退出修复（Windows 0xC0000005）
+
+- test_all.py 收尾段把全部 Qt 析构提前并受控完成：① 关闭并销毁所有顶层窗口
+  （deleteLater 落地用 `sendPostedEvents(None, QEvent.DeferredDelete)` 显式触发，
+  processEvents 不处理该事件类型，缺这一步对象永不销毁）；② WebEngine 专项
+  （view setPage(None) → deleteLater → 默认 Profile 销毁，Windows 上 Chromium
+  子进程析构是崩溃主要来源）；③ gc + 残留 QThread 收尾窗口（遍历 gc.get_objects，
+  无 parent 线程也能覆盖）；④ `shiboken6.delete(app)` 显式销毁 QApplication 单体。
+- 解释器 shutdown 阶段不再有任何 Qt 对象（Linux 等价验证：收尾后 app/顶层窗口/
+  线程计数全部归零，此前 4 个顶层对象常驻）。全程不使用 os._exit 强杀，
+  test_all 22/22 通过且退出码 0。
+
+### 打包与交付
+
+- scripts/ 目录随源码交付并实测通过：bench_startup.py（启动基准，--runs 多轮
+  中位数）、smoke_proxy_v141.py（冒烟 27 项）、stress_proxy_v141.py（压测保真
+  18 项）、proxy_e2e_test.py（端到端 15 项）、resp_e2e_test.py（响应拦截端到端
+  15 项）、scan_consistency.py（扫描一致性 13 关）、exe_verify.py（打包产物
+  检查）、mini_range.py（迷你靶场）+ README.md；全部相对仓库根定位。
+- build_exe.py 两处（onefile/dir）恢复 `--collect-data rfc3987_syntax`（缺失时
+  --mcp-server 入口 FileNotFoundError）。
+- 修复扫描侧栏三行控件叠压（根因：setMinimumWidth(430) 后又 setFixedWidth(380)
+  覆盖下限，侧栏实际 380px，Linux 字宽下「Shell设置/自定义载荷/后缀选择」溢出被右侧
+  面板叠压——侧栏统一固定 460px，splitter 初始 460/660）、「后缀选择」按钮加宽
+  （110→132px）、历史/拦截表时间列加宽。
+- img/ 全部 11 张 README 截图以 v1.4.1 实拍更新（1280×882 全窗口，含真实感
+  业务数据；扫描页结果表+漏洞表、Repeater 请求/响应双视图、代理页历史+拦截+运行状态）。
+- 修复主题样式缺环：gui/themes/dark_theme.py 中 QTextEdit/QPlainTextEdit/QSpinBox/
+  QDoubleSpinBox/QDialog/QMessageBox 的一段 QSS 此前被误放进 enable_dark_title_bar
+  的 docstring（与 DARK_STYLESHEET 无关，样式从未生效）——已移回 DARK_STYLESHEET
+  并做 f-string 花括号转义，多行编辑器/数字输入框/对话框族观感与全局主题一致。
+- 修复代理"拦截请求"开关持久化残留：启动/停止代理等程序动作此前无条件把复选框
+  当前值快照进 ~/.uploadranger/config.json，true 残留后下次启动未勾选却自动进入
+  拦截态；现改为仅用户显式勾选/取消时写盘（加载回填不写盘，程序 _save_config
+  回写已持久化值），配套 8 项行为断言（scripts/verify_intercept_persist.py）。
+
+### 页面与回归验证
+
+- 11 个 tab 逐页截图检查通过；烟雾 27/27；代理端到端 15/15；响应拦截端到端
+  15/15；压测 18 项（512KB 二进制保真 sha256 逐字节比对、204/HEAD、1000 条×512KB
+  灌入 65 req/s、5000 条淘汰、详情切换 20 行 0.01s）；扫描一致性 13 关回调数==
+  结果数；test_all 22/22（soft 退出码 0）；验收包 verify_kit 16/16。
+
+<details>
+<summary>历史版本 (点击展开)</summary>
+
 ## v1.4.0（2026-12-05）- 并发引擎、应用画像与验收加固版
 
 本版本在 v1.3.0 的可信扫描基线上补齐并发扫描引擎与扩展探测能力，并通过 16 项 Windows 实测验收。
@@ -34,9 +176,6 @@
 - **P1-4** test_all.py 去掉 `os._exit(0)`，恢复正常退出路径。
 - **P3** 目标地址自动补协议头；自适应收尾如实显示跳过数；导出弹窗先问脱敏再选位置、
   按钮中文化；Strapi 画像多信号；移除无用 SelectorEventLoopPolicy。
-
-<details>
-<summary>历史版本 (点击展开)</summary>
 
 ## v1.3.0（2026-11-07）- 代理链与可信证据版
 

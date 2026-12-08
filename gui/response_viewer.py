@@ -12,6 +12,8 @@ try:
 except Exception:
     chardet = None
     CHARDET_AVAILABLE = False
+from gui.encoding_utils import detect_text_encoding as _shared_detect_encoding
+from gui.encoding_utils import is_binary_content as _shared_is_binary_content
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QPlainTextEdit,
@@ -81,43 +83,8 @@ class ResponseViewerWidget(QWidget):
         self._render_generation = 0
 
     def _detect_encoding(self, body_bytes: bytes, content_type: str = "") -> tuple:
-        if not body_bytes:
-            return "", "utf-8"
-
-        charset = None
-        if content_type:
-            ct = content_type.lower()
-            if 'charset=' in ct:
-                charset = ct.split('charset=')[-1].strip().split(';')[0].strip('"\'')
-
-        if charset:
-            try:
-                return body_bytes.decode(charset, errors='replace'), charset
-            except Exception:
-                pass
-
-        if CHARDET_AVAILABLE and chardet is not None:
-            try:
-                # 【修复】只采样前 64KB 做编码探测：chardet 全量分析 10MB 会在主线程冻结数秒
-                detected = chardet.detect(body_bytes[:65536])
-                if detected and detected.get('encoding'):
-                    enc = detected['encoding']
-                    conf = detected.get('confidence', 0)
-                    if conf > 0.7:
-                        try:
-                            return body_bytes.decode(enc, errors='replace'), enc
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-
-        for enc in ['utf-8', 'gbk', 'gb2312', 'gb18030', 'big5', 'shift_jis', 'iso-8859-1']:
-            try:
-                return body_bytes.decode(enc, errors='strict'), enc
-            except Exception:
-                continue
-
-        return body_bytes.decode('utf-8', errors='replace'), "utf-8"
+        """【v1.4.1】委托公共实现（gui/encoding_utils.py），代理页查看器共用同一探测。"""
+        return _shared_detect_encoding(body_bytes, content_type)
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -347,34 +314,8 @@ class ResponseViewerWidget(QWidget):
             pass
 
     def _is_binary_content(self, content_type: str, body_bytes: bytes) -> bool:
-        if content_type:
-            ct = content_type.lower()
-            text_hints = ['text/', 'json', 'xml', 'javascript', 'x-www-form-urlencoded', 'xhtml', 'svg', 'graphql']
-            for th in text_hints:
-                if th in ct:
-                    return False
-            binary_types = ['image/', 'audio/', 'video/', 'font/', 'application/octet-stream', 'application/pdf', 'application/zip']
-            for bt in binary_types:
-                if bt in ct:
-                    return True
-
-        if len(body_bytes) >= 4:
-            if body_bytes[:4] == b'\x89PNG':
-                return True
-            if body_bytes[:2] == b'\xFF\xD8':
-                return True
-            if body_bytes[:6] in (b'GIF87a', b'GIF89a'):
-                return True
-            if body_bytes[:2] == b'PK':
-                return True
-
-        if len(body_bytes) > 0:
-            printable = sum(1 for b in body_bytes[:1000] if 32 <= b <= 126 or b in (9, 10, 13))
-            if len(body_bytes) >= 1000 and printable < len(body_bytes[:1000]) * 0.1:
-                return True
-
-        return False
-
+        """【v1.4.1】委托公共实现（gui/encoding_utils.py）。"""
+        return _shared_is_binary_content(content_type, body_bytes)
     def set_response(self, headers_text: str, body_bytes: bytes, content_type: str = "", base_url: str | None = None):
         self._render_generation += 1
         if body_bytes is None:

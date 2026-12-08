@@ -7,15 +7,13 @@ import threading
 import time
 from PySide6.QtCore import QThread
 
-try:
-    from mitmproxy.tools.dump import DumpMaster
-    from mitmproxy import options
-    MITMPROXY_AVAILABLE = True
-except ImportError:
-    MITMPROXY_AVAILABLE = False
+import importlib.util as _iu
+
+# 【v1.4.1 懒加载】不执行 mitmproxy import，仅查元数据（启动代理页不再付出
+# mitmproxy 链的加载成本；真正的 import 在 run() 里完成）
+MITMPROXY_AVAILABLE = _iu.find_spec("mitmproxy") is not None
 
 from .models import ProxySignals, InterceptedFlow
-from .addon import UploadRangerAddon
 
 class ProxyThread(QThread):
     """代理线程 - 在独立线程中运行 mitmproxy"""
@@ -44,6 +42,7 @@ class ProxyThread(QThread):
         # 此前默认 True：GUI 显示未拦截，实际 addon 把全部请求扣住等放行，
         # 表现为"代理启动后第一个请求超时"。
         self._pending_intercept = False
+        self._pending_intercept_resp = False  # 【v1.4.1 响应拦截】启动前待同步勾选
 
     def set_intercept(self, enabled: bool):
         """设置是否拦截（addon 尚未创建时暂存，run_proxy 创建后补应用）"""
@@ -53,12 +52,23 @@ class ProxyThread(QThread):
         if addon:
             addon.set_intercept(bool(enabled))
 
+    def set_intercept_responses(self, enabled: bool):
+        """【v1.4.1】设置是否拦截响应（addon 尚未创建时暂存，run_proxy 创建后补应用）"""
+        with self._lock:
+            self._pending_intercept_resp = bool(enabled)
+            addon = self.addon
+        if addon:
+            addon.set_intercept_responses(bool(enabled))
+
     def forward_request(self, flow_id: str, modified_content: bytes = None,
-                        method: str = None, path: str = None, headers: dict = None):
+                        method: str = None, path: str = None, headers: dict = None,
+                        raw_body: bytes = None):
         """放行请求
 
         method/path/headers 为拦截编辑器完整请求文本的重建结果（可选）；
         旧调用只传 modified_content 时维持 body-only 行为（见 addon.handle_action）。
+        【v1.4.1 二进制保真】raw_body 非空时表示编辑器未被修改，直接沿用拦截时的
+        原始字节放行，完全绕过文本重建（multipart 文件段等二进制内容字节级不变）。
         """
         with self._lock:
             addon, loop = self.addon, self.loop
@@ -66,10 +76,37 @@ class ProxyThread(QThread):
             try:
                 loop.call_soon_threadsafe(
                     addon.handle_action, flow_id, "forward",
-                    modified_content, method, path, headers
+                    modified_content, method, path, headers, raw_body
                 )
             except RuntimeError:
                 pass  # 事件循环已在关闭中，run() 线程的 _cleanup() 负责收尾
+
+    def forward_response(self, flow_id: str, resp_status: str = None,
+                         resp_headers: dict = None, resp_body: bytes = None):
+        """【v1.4.1】放行被挂起的响应（可带编辑器重建的状态行/头/body）"""
+        with self._lock:
+            addon, loop = self.addon, self.loop
+        if addon and loop:
+            try:
+                loop.call_soon_threadsafe(
+                    addon.handle_action, flow_id, "forward",
+                    None, None, None, None, None,
+                    resp_status, resp_headers, resp_body
+                )
+            except RuntimeError:
+                pass
+
+    def drop_response(self, flow_id: str):
+        """【v1.4.1】丢弃被挂起的响应（连接关闭）"""
+        with self._lock:
+            addon, loop = self.addon, self.loop
+        if addon and loop:
+            try:
+                loop.call_soon_threadsafe(
+                    addon.handle_action, flow_id, "drop"
+                )
+            except RuntimeError:
+                pass
 
     def drop_request(self, flow_id: str):
         """丢弃请求"""
@@ -86,10 +123,18 @@ class ProxyThread(QThread):
     def run(self):
         """线程的主入口"""
         import sys
-        
+
+        # 【v1.4.1 懒加载】mitmproxy 链与 addon 都在启动代理这一刻才加载
         if not MITMPROXY_AVAILABLE:
             self.signals.status_changed.emit("错误: mitmproxy 未安装")
             return
+        try:
+            from mitmproxy.tools.dump import DumpMaster
+            from mitmproxy import options
+        except Exception as e:
+            self.signals.status_changed.emit(f"错误: mitmproxy 加载失败 ({e})")
+            return
+        from .addon import UploadRangerAddon
 
         # 【修复】只对 mitmproxy 命名空间降噪，不再篡改全局 root logger（审计 01 号 [中]）
         import logging
@@ -103,11 +148,11 @@ class ProxyThread(QThread):
         mitm_logger.propagate = False
 
         # 【修复】为子线程创建独立的事件循环
-        self.loop = asyncio.new_event_loop()
-        
-        # Linux 环境下使用 DefaultSelector
+        # 【审计 L1】按平台一次构造到位，不再先 new 再覆盖（丢弃第一个循环泄漏）
         if sys.platform.startswith('linux'):
             self.loop = asyncio.SelectorEventLoop()
+        else:
+            self.loop = asyncio.new_event_loop()
         
         # 设置事件循环
         asyncio.set_event_loop(self.loop)
@@ -133,6 +178,7 @@ class ProxyThread(QThread):
             self.master.addons.add(self.addon)
             # 【修复 P1】补应用 addon 创建前收到的拦截态（GUI 启动代理时同步勾选状态）
             self.addon.set_intercept(self._pending_intercept)
+            self.addon.set_intercept_responses(self._pending_intercept_resp)
 
             self._running = True
             self.signals.status_changed.emit(f"代理运行中: {self.host}:{self.port}")
@@ -156,6 +202,17 @@ class ProxyThread(QThread):
                     [master_task, stop_task],
                     return_when=asyncio.FIRST_COMPLETED
                 )
+
+                # 【审计 M3】master_task 异常（如端口被占用）必须检索上抛，
+                # 否则启动失败静默：GUI 已显示"运行中"随后无声停止
+                if master_task in done and not master_task.cancelled():
+                    try:
+                        master_task.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        self.signals.status_changed.emit(f"代理启动失败: {e}")
+                        raise
 
                 # 先关闭 master
                 try:

@@ -351,7 +351,13 @@ class IntruderWorker(QThread):
             request_kwargs = {'headers': headers}
             if body:
                 if isinstance(body, str):
-                    request_kwargs['content'] = body.encode('utf-8')
+                    try:
+                        # 【v1.4.1 二进制保真】latin-1 优先（1:1 字节映射）：来自代理的
+                        # 二进制模板按 latin-1 展示后可无损还原；普通 ASCII 等价；
+                        # 含中文等超出 latin-1 的 payload 回退 utf-8（原行为）
+                        request_kwargs['content'] = body.encode('latin-1')
+                    except UnicodeEncodeError:
+                        request_kwargs['content'] = body.encode('utf-8')
                 else:
                     request_kwargs['content'] = body
             
@@ -1405,14 +1411,32 @@ class IntruderTab(QWidget):
         QApplication.clipboard().setText(text)
     
     def load_request(self, request_data: dict):
-        """加载请求到Intruder"""
+        """加载请求到Intruder
+
+        【v1.4.1 二进制保真】代理转来的请求带 request_body_b64（原始字节）；
+        二进制体按 latin-1 无损展示进模板（payload 标记 § 仍可打在 ASCII 结构上），
+        发送时按 latin-1 还原原始字节，multipart 文件段不再被 UTF-8 编码改坏。
+        """
+        import base64 as _b64mod
         method = request_data.get('method', 'GET')
         url = request_data.get('url', '')
         # 记录完整 URL 供 _parse_request 对相对路径推断 http/https
         self._ref_url = url
         headers = request_data.get('request_headers', '')
         body = request_data.get('request_body', '')
-        
+        self._raw_body_b64 = request_data.get('request_body_b64')
+        self._body_is_binary = False
+        if self._raw_body_b64:
+            try:
+                raw = _b64mod.b64decode(self._raw_body_b64)
+                try:
+                    raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    self._body_is_binary = True
+                    body = raw.decode('latin-1')
+            except Exception:
+                self._raw_body_b64 = None
+
         # 构建请求模板
         req_text = f"{method} {url} HTTP/1.1\n{headers}\n\n{body}"
         self.req_edit.setPlainText(req_text)

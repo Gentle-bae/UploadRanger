@@ -28,16 +28,13 @@ from core.proxy_config import ProxyConfig
 
 # 从子包导入各组件
 from .proxy.models import ProxySignals, InterceptedFlow
-from .proxy.addon import UploadRangerAddon
-from .proxy.proxy_thread import ProxyThread
 from .proxy.history_tab import ProxyHistoryTab
 from .proxy.intercept_tab import ProxyInterceptTab
 
-try:
-    from mitmproxy import http  # noqa: F401
-    MITMPROXY_AVAILABLE = True
-except ImportError:
-    MITMPROXY_AVAILABLE = False
+import importlib.util as _iu
+# 【v1.4.1 懒加载】不执行 mitmproxy import，仅查元数据；mitmproxy 链
+# （ProxyThread/addon）下沉到启动代理时加载
+MITMPROXY_AVAILABLE = _iu.find_spec("mitmproxy") is not None
 
 
 class ProxyWidget(QWidget):
@@ -52,10 +49,19 @@ class ProxyWidget(QWidget):
         super().__init__()
         self.proxy_thread = None
         self._is_toggling = False
+        # 【v1.4.1 修复】加载回填 intercept_cb 期间置 True，避免程序 setChecked 触发
+        # stateChanged 把值当"用户显式勾选"写盘。
+        self._loading_config = False
         self.config_manager = ConfigManager()
         self.upstream_test_done.connect(self._on_upstream_test_done)
         self.init_ui()
         self._load_config()
+
+        # 【v1.4.1】子标签数量徽标刷新（轻量轮询，0.5s）
+        from PySide6.QtCore import QTimer as _QTimer
+        self._badge_timer = _QTimer(self)
+        self._badge_timer.timeout.connect(self._update_tab_badges)
+        self._badge_timer.start(500)
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -100,12 +106,64 @@ class ProxyWidget(QWidget):
         self.intercept_cb.setStyleSheet(f"color: {COLORS['text_primary']};")
         self.intercept_cb.stateChanged.connect(self._on_intercept_changed)
         control_layout.addWidget(self.intercept_cb)
+        self.intercept_resp_cb = QCheckBox("拦截响应")
+        self.intercept_resp_cb.setChecked(False)
+        self.intercept_resp_cb.setStyleSheet(f"color: {COLORS['text_primary']};")
+        self.intercept_resp_cb.stateChanged.connect(self._on_intercept_resp_changed)
+        control_layout.addWidget(self.intercept_resp_cb)
         control_layout.addStretch()
+
+        # 【v1.4.1】拦截队列数徽标（常驻显示，替代此前藏在状态行里的多重信息）
+        self.queue_badge = QLabel("拦截队列 0 条")
+        self.queue_badge.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; padding: 2px 8px;"
+            f"border: 1px solid {COLORS['border']}; border-radius: 4px;")
+        control_layout.addWidget(self.queue_badge)
+
+        # 【v1.4.1】帮助按钮：底部三行常驻提示收进这里，为数据区让出空间
+        help_btn = QPushButton("帮助")
+        help_btn.setFixedWidth(56)
+        help_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLORS['bg_tertiary']};
+                color: {COLORS['text_primary']};
+                border: 1px solid {COLORS['border']};
+                padding: 3px 8px;
+                border-radius: 4px;
+            }}
+            QPushButton:hover {{ border-color: {COLORS['accent']}; }}
+        """)
+        help_btn.clicked.connect(self._show_proxy_help)
+        control_layout.addWidget(help_btn)
         layout.addLayout(control_layout)
 
-        # 【新增】上游代理分组（Issue #8：浏览器 → 本代理 → 上游代理 → 内网目标）
-        upstream_group = QGroupBox("上游代理")
-        upstream_group.setStyleSheet(f"""
+        # 【v1.4.1】上游代理改可折叠：默认收起为紧凑单行（未启用也常驻占一行的问题），
+        # 点击"上游代理 ▸"展开配置区。浏览器 → UploadRanger → 上游代理 → 内网目标（Issue #8）。
+        upstream_toggle_row = QHBoxLayout()
+        self.upstream_toggle_btn = QPushButton("上游代理 ▸")
+        self.upstream_toggle_btn.setFixedHeight(26)
+        self.upstream_toggle_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {COLORS['bg_tertiary']};
+                color: {COLORS['text_primary']};
+                border: 1px solid {COLORS['border']};
+                padding: 2px 12px;
+                border-radius: 4px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{ border-color: {COLORS['accent']}; }}
+        """)
+        self.upstream_toggle_btn.clicked.connect(self._toggle_upstream_panel)
+        upstream_toggle_row.addWidget(self.upstream_toggle_btn)
+        self.upstream_summary_label = QLabel("未启用 · 流量路径：浏览器 → UploadRanger → 目标站点")
+        self.upstream_summary_label.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-size: 11px;")
+        upstream_toggle_row.addWidget(self.upstream_summary_label)
+        upstream_toggle_row.addStretch()
+        layout.addLayout(upstream_toggle_row)
+
+        self.upstream_group = QGroupBox("")
+        self.upstream_group.setStyleSheet(f"""
             QGroupBox {{
                 font-weight: bold;
                 color: {COLORS['accent']};
@@ -120,11 +178,12 @@ class ProxyWidget(QWidget):
                 padding: 0 8px;
             }}
         """)
-        upstream_layout = QHBoxLayout(upstream_group)
+        upstream_layout = QHBoxLayout(self.upstream_group)
         upstream_layout.setContentsMargins(10, 5, 10, 8)
         upstream_layout.setSpacing(10)
 
         self.upstream_cb = QCheckBox("启用上游代理")
+        self.upstream_cb.stateChanged.connect(lambda _: self._refresh_upstream_summary())
         self.upstream_cb.setStyleSheet(f"color: {COLORS['text_primary']};")
         upstream_layout.addWidget(self.upstream_cb)
 
@@ -139,7 +198,10 @@ class ProxyWidget(QWidget):
         self.upstream_test_btn.clicked.connect(self._test_upstream)
         upstream_layout.addWidget(self.upstream_test_btn)
 
-        layout.addWidget(upstream_group)
+        # 默认折叠：展开后才显示配置区（收回固定占位，让给拦截/历史数据区）
+        self.upstream_group.setVisible(False)
+        self._upstream_expanded = False
+        layout.addWidget(self.upstream_group)
 
         # 状态栏
         self.status_label = QLabel("代理未启动")
@@ -163,7 +225,7 @@ class ProxyWidget(QWidget):
         self.intercept_tab.send_to_repeater.connect(self._on_send_to_repeater)
         self.intercept_tab.send_to_intruder.connect(self._on_send_to_intruder)
         self.intercept_tab.send_to_scanner.connect(self._on_send_to_scanner)
-        self.tabs.addTab(self.intercept_tab, "拦截")
+        self.tabs.addTab(self.intercept_tab, "拦截 (0)")
 
         self.history_tab = ProxyHistoryTab(None, self.config_manager)
         self.history_tab.send_to_repeater.connect(self._on_send_to_repeater)
@@ -173,13 +235,52 @@ class ProxyWidget(QWidget):
 
         layout.addWidget(self.tabs)
 
-        tip_label = QLabel(
-            "提示: 1. 监听地址/端口可在上方修改（默认 127.0.0.1:8080）\n"
-            "     2. 浏览器代理需与这里填写的 IP、端口一致\n"
-            "     3. 首次使用 HTTPS 需要访问 http://mitm.it 安装 mitmproxy 证书"
-        )
-        tip_label.setStyleSheet(f"color: {COLORS['text_secondary']}; padding: 5px; font-size: 12px;")
-        layout.addWidget(tip_label)
+        # 【v1.4.1】原底部三行常驻提示已收进「帮助」按钮（_show_proxy_help），
+        # 释放垂直空间给拦截/历史与详情区。
+
+    def _toggle_upstream_panel(self):
+        """【v1.4.1】展开/收起上游代理配置区，并更新紧凑行摘要"""
+        self._upstream_expanded = not self._upstream_expanded
+        self.upstream_group.setVisible(self._upstream_expanded)
+        self.upstream_toggle_btn.setText("上游代理 ▾" if self._upstream_expanded else "上游代理 ▸")
+        self._refresh_upstream_summary()
+
+    def _refresh_upstream_summary(self):
+        """【v1.4.1】上游代理紧凑行摘要文本（启用状态/地址联动刷新）"""
+        enabled = self.upstream_cb.isChecked()
+        addr = self.upstream_input.text().strip() or "未配置"
+        if enabled:
+            self.upstream_summary_label.setText(f"已启用 · 上游 {addr}")
+            self.upstream_summary_label.setStyleSheet(
+                f"color: {COLORS['success']}; font-size: 11px;")
+        else:
+            self.upstream_summary_label.setText(
+                "未启用 · 流量路径：浏览器 → UploadRanger → 目标站点")
+            self.upstream_summary_label.setStyleSheet(
+                f"color: {COLORS['text_secondary']}; font-size: 11px;")
+
+    def _show_proxy_help(self):
+        """【v1.4.1】代理页使用帮助（原底部常驻三行提示）"""
+        QMessageBox.information(
+            self, "代理使用帮助",
+            "1. 监听地址/端口可在上方修改（默认 127.0.0.1:8080）。\n"
+            "2. 浏览器代理需与这里填写的 IP、端口一致。\n"
+            "3. 首次使用 HTTPS 需要浏览器访问 http://mitm.it 安装 mitmproxy 证书。\n"
+            "4. 勾选「拦截请求」后，请求会停在拦截队列等待放行/丢弃/编辑；"
+            "30 秒未操作会自动放行（倒计时显示在编辑器上方）。\n"
+            "5. 二进制请求体（multipart 文件段等）未修改直接放行时字节级保持不变；"
+            "需要修改时只改动 latin-1 显示范围内的内容。")
+
+    def _update_tab_badges(self):
+        """【v1.4.1】拦截/历史子标签数量徽标"""
+        try:
+            n_int = len(self.intercept_tab.intercepted_list)
+            n_hist = self.history_tab.history_table.rowCount()
+            self.tabs.setTabText(0, f"拦截 ({n_int})")
+            self.tabs.setTabText(1, f"历史 ({n_hist})")
+            self.queue_badge.setText(f"拦截队列 {n_int} 条")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 代理控制
@@ -214,6 +315,7 @@ class ProxyWidget(QWidget):
                         if upstream_pc is None:
                             return
                         upstream_url = upstream_pc.url
+                    from .proxy.proxy_thread import ProxyThread  # 【v1.4.1 懒加载】启动代理时才加载 mitmproxy 链
                     self.proxy_thread = ProxyThread(host, port, upstream_url=upstream_url)
                     self.proxy_thread.signals.request_intercepted.connect(self._on_intercepted)
                     self.proxy_thread.signals.request_logged.connect(self._on_logged)
@@ -223,6 +325,8 @@ class ProxyWidget(QWidget):
                     self.proxy_thread.signals.flow_timeout.connect(
                         self.intercept_tab.remove_intercepted_flow)
                     self.proxy_thread.set_intercept(self.intercept_cb.isChecked())
+                    self.proxy_thread.set_intercept_responses(
+                        self.intercept_resp_cb.isChecked())
                     self.proxy_thread.start()
                     self.start_btn.setText("停止代理")
                     self._apply_btn_style(self.start_btn, COLORS['danger'], '#dc2626')
@@ -280,6 +384,14 @@ class ProxyWidget(QWidget):
     # 信号处理
     # ------------------------------------------------------------------
 
+    def _on_intercept_resp_changed(self, state):
+        """【v1.4.1】响应拦截开关热切换（与请求拦截同一链路）"""
+        checked = self.intercept_resp_cb.isChecked()
+        if self.proxy_thread:
+            self.proxy_thread.set_intercept_responses(checked)
+            self.status_label.setText(
+                f"代理运行中 · 响应拦截{'开启' if checked else '关闭'}")
+
     def _on_intercept_changed(self, state):
         # 【修复 P1-2】PySide6 6.10 的 stateChanged 信号传的是 int（2），与
         # Qt.Checked 枚举比较恒为 False，导致勾选后拦截开关一直是关。
@@ -295,6 +407,10 @@ class ProxyWidget(QWidget):
         else:
             self.status_label.setText(
                 f"拦截{'已勾选' if checked else '已取消'}（代理未启动，启动后生效）")
+        # 【v1.4.1 修复】仅用户显式勾选/取消时持久化；启动加载回填（_loading_config）
+        # 不写盘，避免"没勾选却以 true 残留进 config.json，下次启动默认拦截"。
+        if not getattr(self, '_loading_config', False):
+            self._save_intercept_state(checked)
 
     def _on_status_changed(self, status):
         self.status_label.setText(status)
@@ -305,7 +421,11 @@ class ProxyWidget(QWidget):
 
     def _on_intercepted(self, intercepted):
         self.intercept_tab.add_intercepted(intercepted)
-        self.history_tab.add_request(intercepted)
+        # 【审计 H1】响应挂起条目对同一 flow 二次 emit request_intercepted，
+        # 历史表不能再次 add（否则同一 flow 两行 + 字节双计）；响应体的字节
+        # 由放行/正常到达路径的 update_request 按增量补计
+        if getattr(intercepted, "direction", "req") != "resp":
+            self.history_tab.add_request(intercepted)
 
     def _on_logged(self, intercepted):
         self.history_tab.add_request(intercepted)
@@ -333,7 +453,9 @@ class ProxyWidget(QWidget):
         self.host_input.setText(cfg.get('host', '127.0.0.1'))
         self.port_input.setText(str(cfg.get('port', 8080)))
         # 【修复 P1-2】配置缺省与复选框默认（False）一致，避免"显示未拦截实际拦截"
+        self._loading_config = True
         self.intercept_cb.setChecked(bool(cfg.get('intercept', False)))
+        self._loading_config = False
         self.history_tab.load_filter_config()
         # 【新增】回填上游代理输入框与勾选状态
         self._load_upstream_config()
@@ -345,10 +467,34 @@ class ProxyWidget(QWidget):
             port = int(self.port_input.text() or 8080)
         except ValueError:
             port = 8080
+        # 【v1.4.1 修复】拦截开关只在用户显式勾选/取消时持久化（_on_intercept_changed
+        # → _save_intercept_state）。启动/停止代理等程序动作不得快照复选框当前值——
+        # 此前停代理时把 true 残留进 config.json，下次启动未勾选却自动进入拦截态。
+        # 这里回写已持久化的值，保证 host/port 保存时 intercept 键不变。
+        persisted = False
+        try:
+            persisted = bool(self.config_manager.get_proxy_config().get('intercept', False))
+        except Exception:
+            pass
         self.config_manager.set_proxy_config(
             self.host_input.text() or '127.0.0.1',
             port,
-            self.intercept_cb.isChecked()
+            persisted
+        )
+        self.config_manager.save()
+
+    def _save_intercept_state(self, checked: bool):
+        """仅用户显式勾选/取消"拦截请求"时调用：把该键写盘。"""
+        if not self.config_manager:
+            return
+        try:
+            port = int(self.port_input.text() or 8080)
+        except ValueError:
+            port = 8080
+        self.config_manager.set_proxy_config(
+            self.host_input.text() or '127.0.0.1',
+            port,
+            bool(checked)
         )
         self.config_manager.save()
 

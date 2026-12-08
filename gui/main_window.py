@@ -32,7 +32,8 @@ import webbrowser
 
 from .themes.dark_theme import apply_dark_theme, COLORS
 from .traffic_viewer import TrafficViewer
-from .proxy_widget import ProxyWidget
+# 【v1.4.1 懒加载】ProxyWidget（含 mitmproxy 链 import）延迟到首次切到
+# 代理页/首次访问 proxy_widget 属性时加载，缩短主窗口启动时间
 from .repeater_widget import RepeaterWidget
 from .intruder_widget import IntruderWidget
 from .syntax_highlighter import HTTPHighlighter, WebShellHighlighter
@@ -944,11 +945,11 @@ class MainWindow(QMainWindow):
                         self._log("停止超时,可能有在途请求")
                     self.worker = None
             
-            # 2. 停止代理线程
-            if hasattr(self, 'proxy_widget') and self.proxy_widget:
+            # 2. 停止代理线程（懒加载：仅在已真实构建时）
+            if self._proxy_widget is not None:
                 self._log("正在停止代理线程...")
                 try:
-                    self.proxy_widget.stop_proxy()
+                    self._proxy_widget.stop_proxy()
                 except Exception:
                     pass
             
@@ -1143,7 +1144,7 @@ class MainWindow(QMainWindow):
 
             # 【修复】先停止旧组件的后台资源：旧代理线程（mitmproxy）若仍在监听会误导用户，
             # 旧 MCP 面板持有的 QProcess 也要一并回收
-            old_proxy = getattr(self, 'proxy_widget', None)
+            old_proxy = self._proxy_widget
             if old_proxy is not None:
                 try:
                     old_proxy.stop_proxy()
@@ -1172,10 +1173,12 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             
-            # 重新创建所有标签页
+            # 重新创建所有标签页（懒加载状态复位；代理页与启动一致延迟构建）
+            self._proxy_widget = None
+            self._proxy_tab_loaded = False
             self._create_scan_tab()
             self._create_traffic_tab()
-            self._create_proxy_tab()
+            self._create_proxy_placeholder()
             self._create_repeater_tab()
             self._create_intruder_tab()
             self._create_payload_tab()
@@ -1510,8 +1513,8 @@ class MainWindow(QMainWindow):
         # 流量查看标签
         self._create_traffic_tab()
         
-        # 代理标签 (放在Repeater和Intruder前面)
-        self._create_proxy_tab()
+        # 代理标签 (放在Repeater和Intruder前面) —— 懒加载：占位页占位，首次切换时构建
+        self._create_proxy_placeholder()
         
         # Repeater标签
         self._create_repeater_tab()
@@ -1581,9 +1584,11 @@ class MainWindow(QMainWindow):
         
         # 左侧配置面板
         left_panel = QWidget()
-        left_panel.setMinimumWidth(430)
-        left_panel.setMaximumWidth(470)
-        left_panel.setFixedWidth(380)
+        # 【修复】此前 setMinimumWidth(430)/setMaximumWidth(470) 之后又 setFixedWidth(380)，
+        # 固定宽覆盖了下限 → 侧栏实际 380px；Windows(雅黑) 勉强排下，Linux(Noto CJK 字宽大 ~9%)
+        # 下「模式/扫描策略/后缀」三行溢出，Shell设置/自定义载荷按钮被右侧面板叠压。
+        # 统一固定 460px（4 字按钮 + 计数标签完整排开，Windows 下仅多 30px 侧栏）。
+        left_panel.setFixedWidth(460)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(15)
@@ -1771,7 +1776,7 @@ class MainWindow(QMainWindow):
         
         # 后缀选择按钮
         self.ext_select_btn = QPushButton("后缀选择")
-        self.ext_select_btn.setFixedWidth(110)  # 修复按钮显示不全
+        self.ext_select_btn.setFixedWidth(132)  # 修复按钮显示不全（4字+padding 需要>120px）
         self.ext_select_btn.setCursor(Qt.PointingHandCursor)
         self.ext_select_btn.clicked.connect(self._open_extension_selector)
         options_row.addWidget(self.ext_select_btn)
@@ -1962,7 +1967,7 @@ class MainWindow(QMainWindow):
         # 设置分割器比例
         results_widget.setMinimumHeight(260)
         vulns_widget.setMinimumHeight(330)
-        splitter.setSizes([360, 440])
+        splitter.setSizes([460, 660])
         
         right_layout.addWidget(splitter)
         
@@ -2318,13 +2323,67 @@ class MainWindow(QMainWindow):
         except (ValueError, KeyError) as exc:
             QMessageBox.warning(self, "Magic Bytes", f"输入无效：{exc}")
     
+    # 【v1.4.1 懒加载】代理页按需创建：启动时只放占位页，首次切到该页或首次
+    # 访问 proxy_widget 属性时才真正构建（外部脚本/模块按属性访问，兼容）。
+    @property
+    def proxy_widget(self):
+        if self._proxy_widget is None:
+            self._create_proxy_tab()
+        return self._proxy_widget
+
+    def _create_proxy_placeholder(self):
+        """启动期用轻量占位页占住「代理」标签位置"""
+        self._proxy_widget = None
+        self._proxy_tab_loaded = False
+        ph = QWidget()
+        ph_layout = QVBoxLayout(ph)
+        ph_layout.setContentsMargins(15, 15, 15, 15)
+        ph_label = QLabel("代理模块加载中…（首次切换到本页时自动加载）")
+        ph_label.setAlignment(Qt.AlignCenter)
+        ph_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px;")
+        ph_layout.addWidget(ph_label)
+        self.tabs.addTab(ph, "代理")
+        self._proxy_placeholder_widget = ph
+        # 【审计 L2】重置标签页会反复执行到这里；连接前先断开防累积
+        try:
+            self.tabs.currentChanged.disconnect(self._on_tab_changed_lazy)
+        except (RuntimeError, TypeError):
+            pass
+        self.tabs.currentChanged.connect(self._on_tab_changed_lazy)
+
+    def _on_tab_changed_lazy(self, idx: int):
+        """【v1.4.1 懒加载】首次切到代理页时替换占位页为真实代理组件"""
+        if self._proxy_tab_loaded:
+            return
+        w = self.tabs.widget(idx)
+        if w is self._proxy_placeholder_widget:
+            self._create_proxy_tab()
+
     def _create_proxy_tab(self):
-        """创建代理标签页"""
-        self.proxy_widget = ProxyWidget()
-        self.proxy_widget.send_to_repeater.connect(self._load_to_repeater)
-        self.proxy_widget.send_to_intruder.connect(self._load_to_intruder)
-        self.proxy_widget.send_to_scanner.connect(self._start_scan_from_request)
-        self.tabs.addTab(self.proxy_widget, "代理")
+        """创建代理标签页（懒加载入口；重复调用幂等）"""
+        if self._proxy_tab_loaded:
+            return
+        from .proxy_widget import ProxyWidget  # 延迟 import mitmproxy 链
+        real = ProxyWidget()
+        real.send_to_repeater.connect(self._load_to_repeater)
+        real.send_to_intruder.connect(self._load_to_intruder)
+        real.send_to_scanner.connect(self._start_scan_from_request)
+        idx = self.tabs.indexOf(self._proxy_placeholder_widget) if self._proxy_placeholder_widget else -1
+        if idx >= 0:
+            self.tabs.removeTab(idx)
+            self.tabs.insertTab(idx, real, "代理")
+            self._proxy_placeholder_widget.deleteLater()
+            self._proxy_placeholder_widget = None
+            # 【修复】removeTab 删除占位页后 Qt 会把 currentIndex 挪到邻居
+            # （实测首次点"代理"跳到 Repeater），insertTab 不会自动切回。
+            # 先置 loaded 再显式切回，保证首次点击就停在代理页；
+            # setCurrentIndex 触发的 currentChanged 里 loaded 已为 True，不会重建。
+            self._proxy_tab_loaded = True
+            self.tabs.setCurrentIndex(idx)
+        else:
+            self.tabs.addTab(real, "代理")
+        self._proxy_widget = real
+        self._proxy_tab_loaded = True
     
     def _create_logs_tab(self):
         """创建日志标签页"""
@@ -2600,10 +2659,22 @@ class MainWindow(QMainWindow):
                 headers = data.get("request_headers") or data.get("headers") or ""
                 if isinstance(headers, dict):
                     headers = "\r\n".join(f"{k}: {v}" for k, v in headers.items())
-                body = data.get("request_body") or data.get("body") or ""
-                if isinstance(body, bytes):
-                    body = body.decode("latin-1", errors="replace")
-                raw = f"{method} {url} HTTP/1.1\r\n{headers}\r\n\r\n{body}"
+                # 【v1.4.1 二进制保真】代理转来的请求带 request_body_b64（原始字节），
+                # 优先用原始字节构造 raw（multipart part 字节级检测不失真）
+                b64 = data.get("request_body_b64")
+                if b64:
+                    import base64 as _b64mod
+                    try:
+                        body_bytes = _b64mod.b64decode(b64)
+                        raw = (f"{method} {url} HTTP/1.1\r\n{headers}\r\n\r\n"
+                               .encode("latin-1", errors="replace") + body_bytes)
+                    except Exception:
+                        raw = None
+                if not raw:
+                    body = data.get("request_body") or data.get("body") or ""
+                    if isinstance(body, bytes):
+                        body = body.decode("latin-1", errors="replace")
+                    raw = f"{method} {url} HTTP/1.1\r\n{headers}\r\n\r\n{body}"
             template = parse_raw_request(raw, base_url=self.url_input.text().strip() or None)
             if not template.file_parts:
                 raise ValueError("当前请求不是 multipart 文件上传请求；请选择上传接口的 POST 请求，而非 /uploads/ 文件访问验证请求。")
@@ -3106,7 +3177,18 @@ class MainWindow(QMainWindow):
 
             # 【修复 P3-1】收尾如实显示跳过数（自适应模式计划 1200、实测 81、跳过
             # 1119 时，界面此前停在"跳过: 0"且进度 7-10%），并把进度条推到 100%。
+            # 【v1.4.1 补】正常完成路径此前只读 _scan_skipped_cumulative（仅在
+            # 停止/续扫路径更新），导致"计划 400 / 实测 30 / 跳过 370、界面 [0]"；
+            # 现把本轮 result.stats.payloads_skipped 一并累计。
             _skipped_total = int(getattr(self, '_scan_skipped_cumulative', 0) or 0)
+            _skipped_seg = 0
+            if result:
+                try:
+                    _skipped_seg = int((getattr(result, 'stats', {}) or {}).get('payloads_skipped', 0) or 0)
+                except (TypeError, ValueError):
+                    _skipped_seg = 0
+            _skipped_total += _skipped_seg
+            self._scan_skipped_cumulative = _skipped_total
             _planned_total = int(getattr(self, '_scan_progress_total', 0) or 0)
             self.progress_bar.setValue(100)
             self.scan_state_label.setText(

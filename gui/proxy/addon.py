@@ -3,6 +3,7 @@
 """mitmproxy Addon - UploadRangerAddon"""
 
 import asyncio
+import os
 from typing import Dict, Optional
 from urllib.parse import urlsplit
 
@@ -15,7 +16,15 @@ except ImportError:
 from .models import ProxySignals, InterceptedFlow
 
 # 拦截等待超时（秒）：超时后自动放行并通知 GUI 移除对应行
-INTERCEPT_TIMEOUT = 30
+# 常量上移到 models（mitmproxy import 下沉后保持 addon 内引用兼容）
+try:
+    from .models import INTERCEPT_TIMEOUT
+except ImportError:
+    INTERCEPT_TIMEOUT = 30
+# 【v1.4.1】单条请求/响应体的存储上限（字节）：超过截断保存并标记 body_truncated，
+# 避免 5000 条历史全量常驻内存（大文件上传/大响应场景）。展示与放行原始字节均不受影响，
+# 仅超出部分不保留（详情有提示）。
+MAX_BODY_STORE = 2 * 1024 * 1024
 
 
 class UploadRangerAddon:
@@ -32,10 +41,17 @@ class UploadRangerAddon:
         self._index_by_mitm_id: Dict[str, str] = {}
         self.flow_counter = 0
         self._pending_tasks: list = []  # 保存 asyncio 任务引用，供 cancel_all_tasks 真正取消
+        # 【v1.4.1 响应拦截】响应挂起开关与启动代理前的待同步勾选
+        self.intercept_responses = False
+        self._pending_intercept_resp = False
 
     def set_intercept(self, enabled: bool):
         """设置是否拦截"""
         self.intercept_enabled = enabled
+
+    def set_intercept_responses(self, enabled: bool):
+        """【v1.4.1】设置是否拦截响应（挂起后可编辑状态行/头/body 再放行）"""
+        self.intercept_responses = bool(enabled)
 
     # ------------------------------------------------------------------
     # 等待条目管理
@@ -64,13 +80,21 @@ class UploadRangerAddon:
         flow_id = str(self.flow_counter)
 
         # 创建拦截对象
+        _req_raw = flow.request.content if flow.request.content else b''
+        if len(_req_raw) > MAX_BODY_STORE:
+            _req_raw = _req_raw[:MAX_BODY_STORE]
         intercepted = InterceptedFlow(
             flow_id=flow_id,
             method=flow.request.method,
             url=flow.request.url,
             headers=dict(flow.request.headers),
-            content=flow.request.content if flow.request.content else b''
+            content=_req_raw
         )
+        intercepted.body_truncated = len(flow.request.content or b'') > MAX_BODY_STORE
+        try:
+            intercepted.headers_multi = list(flow.request.headers.multi_items())
+        except Exception:
+            intercepted.headers_multi = None
         intercepted.set_flow(flow)
 
         if self.intercept_enabled:
@@ -114,6 +138,10 @@ class UploadRangerAddon:
                     pass
                 # 【修复】只标 released 不删条目，等 response() 关联完成后清理
                 intercepted.released = True
+                # 【v1.4.1 响应拦截】响应挂起超时：hook 不会重入，必须在此
+                # 补历史关联，否则该流在历史里永远"等待响应"
+                if intercepted.direction == "resp" and getattr(flow, "response", None):
+                    self._finalize_response(intercepted.id, flow)
                 # 【修复】超时自动放行必须通知 GUI 移除对应行，
                 # 否则 GUI 侧再点"放行"会因条目状态不一致而静默失效（审计 01 号 [低]）
                 self.signals.flow_timeout.emit(flow_id)
@@ -131,6 +159,15 @@ class UploadRangerAddon:
                 self._remove(flow_id)
         except Exception as e:
             print(f"Error in _wait_for_action for {flow_id}: {e}")
+            # 【审计 L7】异常兜底：不 resume 会把连接挂死到客户端超时
+            entry = self.waiting_flows.get(flow_id)
+            if entry:
+                flow0, _, intercepted0 = entry
+                try:
+                    flow0.resume()
+                except Exception:
+                    pass
+                intercepted0.released = True
         # 【修复】finally 不再删除条目：放行路径保留条目给 response() 完成关联
 
     def cancel_all_tasks(self):
@@ -148,7 +185,10 @@ class UploadRangerAddon:
     # ------------------------------------------------------------------
 
     def handle_action(self, flow_id: str, action: str, modified_content: bytes = None,
-                      method: str = None, path: str = None, headers: Optional[Dict[str, str]] = None):
+                      method: str = None, path: str = None, headers: Optional[Dict[str, str]] = None,
+                      raw_body: bytes = None,
+                      resp_status: str = None, resp_headers: Optional[Dict[str, str]] = None,
+                      resp_body: bytes = None):
         """处理用户操作 - 立即触发异步事件
 
         forward 时若携带 method/path/headers（拦截编辑器完整请求文本的重建结果），
@@ -159,9 +199,88 @@ class UploadRangerAddon:
             return
 
         flow, event, intercepted = self.waiting_flows[flow_id]
+        # 【v1.4.1】响应编辑结果（direction="resp" 分支使用）
+        intercepted.resp_status_raw = resp_status
+        intercepted.resp_headers_raw = resp_headers
+        intercepted.resp_body_raw = resp_body
 
         try:
+            # 【v1.4.1 响应拦截】响应挂起条目的放行/丢弃
+            if intercepted.direction == "resp":
+                if action == "drop":
+                    # 【审计 M1】同请求丢弃：先 resume 解除挂起再 kill
+                    try:
+                        flow.resume()
+                    except Exception:
+                        pass
+                    try:
+                        flow.kill()
+                    except Exception:
+                        pass
+                    intercepted.dropped = True
+                    intercepted.released = True
+                    try:
+                        flow._ur_logged = True
+                    except Exception:
+                        pass
+                    intercepted.status_code = 0
+                    intercepted.response_done = True
+                    self.signals.response_received.emit(intercepted, flow)
+                    self._remove(flow_id)
+                    if event and not event.is_set():
+                        event.set()
+                    return
+                # forward：resp_status/resp_headers/resp_body 为编辑器重建结果；
+                # resp_body=None 且 resp_headers=None 时 body 未修改（原始字节放行）
+                if resp_status is not None:
+                    try:
+                        # 兼容 "HTTP/1.1 200 OK" 的版本前缀残留（编辑器首行
+                        # "1.1 200 OK"）：取第一个纯数字 token 作状态码
+                        parts = resp_status.split()
+                        idx = next((i for i, s in enumerate(parts) if s.isdigit()), None)
+                        if idx is None:
+                            raise ValueError(resp_status)
+                        flow.response.status_code = int(parts[idx])
+                        flow.response.reason = " ".join(parts[idx + 1:])
+                    except Exception:
+                        pass  # 状态行不可解析时保持原状态码
+                if resp_headers is not None:
+                    # 【审计 M5】按编辑器解析的头行列表重建，同名多行保留
+                    #（Set-Cookie 两条不能合并为逗号单条）；dict 仅为旧调用兼容
+                    flow.response.headers.clear()
+                    if isinstance(resp_headers, dict):
+                        for k, v in resp_headers.items():
+                            flow.response.headers[k] = v
+                    else:
+                        for k, v in resp_headers:
+                            flow.response.headers.add(k, v)
+                if resp_body is not None:
+                    flow.response.content = resp_body
+                    flow.response.headers["Content-Length"] = str(len(resp_body))
+                intercepted.released = True
+                flow.resume()
+                # hook 不会重入：放行后立即完成历史关联
+                self._finalize_response(flow_id, flow)
+                if event and not event.is_set():
+                    event.set()
+                return
+
             if action == "forward":
+                if raw_body is not None:
+                    # 【v1.4.1 二进制保真】body 用拦截时的原始字节（字节级不变）：
+                    # - 编辑器完全未修改：只带 raw_body；
+                    # - 仅改了请求行/头（二进制 body 段与基线一致）：同时带
+                    #   method/path/headers，先重建行/头再落原始 body。
+                    if method is not None or path is not None or headers is not None:
+                        self._rebuild_request(flow, intercepted, method, path, headers, None)
+                    flow.request.content = raw_body
+                    flow.request.headers["Content-Length"] = str(len(raw_body))
+                    intercepted.content = raw_body
+                    flow.resume()
+                    intercepted.released = True
+                    if event and not event.is_set():
+                        event.set()
+                    return
                 if method is not None or path is not None or headers is not None:
                     # 【修复】拦截编辑器为完整请求文本，全量重建 flow.request（审计 01 号 [中]）
                     self._rebuild_request(flow, intercepted, method, path, headers, modified_content)
@@ -174,10 +293,31 @@ class UploadRangerAddon:
                 flow.resume()
                 intercepted.released = True
             elif action == "drop":
-                flow.kill()
+                # 【审计 M1】mitmproxy 的 flow.kill() 不会解除 hook 的
+                # wait_for_resume 挂起（resume() 因 killed 早退），直接 kill
+                # 会让 handler 永久阻塞、连接不关闭。先 resume 解除挂起，
+                # 层的 check_killed 随后看到 KILLED 状态走标准关闭流程。
+                try:
+                    flow.resume()
+                except Exception:
+                    pass
+                try:
+                    flow.kill()
+                except Exception:
+                    pass
                 intercepted.dropped = True
                 intercepted.released = True
-                # flow 被丢弃后不会再有响应，条目直接清理
+                # 【审计 M2】墓碑：kill→check_killed 会触发 error() 回调，
+                # 置 _ur_logged 防止 fallback 分支重复建档
+                try:
+                    flow._ur_logged = True
+                except Exception:
+                    pass
+                # flow 被丢弃后不会再有响应，条目直接清理；
+                # 历史行同步为丢弃态（【审计 M4】此前永远"等待响应"）
+                intercepted.status_code = 0
+                intercepted.response_done = True
+                self.signals.response_received.emit(intercepted, flow)
                 self._remove(flow_id)
 
             # 立即唤醒等待的协程
@@ -191,7 +331,8 @@ class UploadRangerAddon:
 
     @staticmethod
     def _rebuild_request(flow, intercepted: InterceptedFlow, method: str,
-                         path: str, headers: Optional[Dict[str, str]], body: Optional[bytes]):
+                         path: str, headers, body: Optional[bytes]):
+        # 【审计 M5】headers 支持列表（(k, v) 元组序列，保重保序）与 dict 两种形态
         """用编辑器重建的完整请求字段整体重建 flow.request
 
         - 编辑器首行可能是完整 URL（scheme://host/path），需归一为 origin-form path；
@@ -212,10 +353,15 @@ class UploadRangerAddon:
             else:
                 flow.request.path = path
         if headers is not None:
-            # 先清空再逐个写入，保证用户删除的头不残留
+            # 先清空再逐个写入，保证用户删除的头不残留；
+            # 【审计 M5】列表形态按 (k, v) 逐条 add，同名多行保留（多值头保真）
             flow.request.headers.clear()
-            for k, v in headers.items():
-                flow.request.headers[k] = v
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    flow.request.headers[k] = v
+            else:
+                for k, v in headers:
+                    flow.request.headers.add(k, v)
         if body is not None:
             flow.request.content = body
             # 重建后 Content-Length 必须重算
@@ -227,14 +373,73 @@ class UploadRangerAddon:
         intercepted.modified = True
 
     def response(self, flow):
-        """处理响应 - 通过 mitm flow.id 直接索引 O(1) 关联"""
+        """处理响应 - 通过 mitm flow.id 直接索引 O(1) 关联
+
+        【v1.4.1 响应拦截】请求条目已在册且响应拦截开启时挂起响应：
+        flow.intercept() 挂起后 hook 即返回且不会重入，放行/超时路径在
+        handle_action/_wait_for_action 里调 _finalize_response 完成历史关联。
+        """
         local_id = self._index_by_mitm_id.get(flow.id)
+        if (local_id and local_id in self.waiting_flows
+                and self.intercept_responses
+                and not getattr(flow, "_ur_resp_intercepted", False)):
+            flow._ur_resp_intercepted = True
+            _, _, intercepted = self.waiting_flows[local_id]
+            intercepted.direction = "resp"
+            reason = getattr(flow.response, "reason", "") or ""
+            intercepted.resp_status = f"{flow.response.status_code} {reason}".strip()
+            intercepted.response_headers = dict(flow.response.headers)
+            try:
+                intercepted.response_headers_multi = list(
+                    flow.response.headers.multi_items())
+            except Exception:
+                intercepted.response_headers_multi = None
+            _resp_raw = flow.response.content if flow.response.content else b''
+            if len(_resp_raw) > MAX_BODY_STORE:
+                _resp_raw = _resp_raw[:MAX_BODY_STORE]
+                intercepted.body_truncated = True
+            intercepted.response_content = _resp_raw
+            intercepted.intercepted = True
+            flow.intercept()
+            event = asyncio.Event()
+            intercepted.set_event(event)
+            self._store(local_id, flow, event, intercepted)
+            self.signals.request_intercepted.emit(intercepted)
+            task = asyncio.create_task(self._wait_for_action(local_id, event))
+            self._pending_tasks.append(task)
+            task.add_done_callback(
+                lambda t: self._pending_tasks.remove(t) if t in self._pending_tasks else None
+            )
+            return
+
+        self._finalize_response(local_id, flow)
+
+    def _finalize_response(self, local_id, flow):
+        """响应关联入历史（正常到达 / 响应放行 / 超时放行 共用）"""
         if local_id and local_id in self.waiting_flows:
             _, _, intercepted = self.waiting_flows[local_id]
+            # 【审计 M2】墓碑：防 error() 回调（如连接在收尾瞬间断开）对同一
+            # flow 走 fallback 分支重复建档
+            try:
+                flow._ur_logged = True
+            except Exception:
+                pass
             # 更新响应信息
             intercepted.status_code = flow.response.status_code
+            intercepted.resp_status = ""
+            intercepted.direction = "req"
             intercepted.response_headers = dict(flow.response.headers)
-            intercepted.response_content = flow.response.content if flow.response.content else b''
+            _resp_raw = flow.response.content if flow.response.content else b''
+            intercepted.response_done = True
+            try:
+                intercepted.duration_ms = int(
+                    (flow.response.timestamp_end - flow.request.timestamp_start) * 1000)
+            except Exception:
+                intercepted.duration_ms = None
+            if len(_resp_raw) > MAX_BODY_STORE:
+                _resp_raw = _resp_raw[:MAX_BODY_STORE]
+                intercepted.body_truncated = True
+            intercepted.response_content = _resp_raw
 
             # 通知 GUI
             self.signals.response_received.emit(intercepted, flow)
@@ -259,7 +464,17 @@ class UploadRangerAddon:
         )
         intercepted.status_code = flow.response.status_code
         intercepted.response_headers = dict(flow.response.headers)
-        intercepted.response_content = flow.response.content if flow.response.content else b''
+        intercepted.response_done = True
+        try:
+            intercepted.duration_ms = int(
+                (flow.response.timestamp_end - flow.request.timestamp_start) * 1000)
+        except Exception:
+            intercepted.duration_ms = None
+        _resp_raw = flow.response.content if flow.response.content else b''
+        if len(_resp_raw) > MAX_BODY_STORE:
+            _resp_raw = _resp_raw[:MAX_BODY_STORE]
+            intercepted.body_truncated = True
+        intercepted.response_content = _resp_raw
         intercepted.intercepted = False
         self.signals.request_logged.emit(intercepted)
         self.signals.response_received.emit(intercepted, flow)
@@ -272,8 +487,14 @@ class UploadRangerAddon:
         if local_id and local_id in self.waiting_flows:
             _, _, intercepted = self.waiting_flows[local_id]
             intercepted.status_code = 0
+            intercepted.response_done = True
             intercepted.response_headers = {}
             intercepted.response_content = b""
+            # 【审计 M2】墓碑：该 flow 已关联入历史，防重复建档
+            try:
+                flow._ur_logged = True
+            except Exception:
+                pass
             err = getattr(flow, "error", None)
             intercepted.response_headers["X-UploadRanger-Error"] = str(err) if err else "connection error"
             self.signals.response_received.emit(intercepted, flow)
@@ -293,6 +514,7 @@ class UploadRangerAddon:
             content=flow.request.content if flow.request.content else b''
         )
         intercepted.status_code = 0
+        intercepted.response_done = True
         err = getattr(flow, "error", None)
         intercepted.response_headers = {"X-UploadRanger-Error": str(err) if err else "connection error"}
         intercepted.response_content = b""
